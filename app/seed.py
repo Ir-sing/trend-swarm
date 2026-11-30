@@ -1,7 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import (
-    ConnectorCredential, AgentRoleConfig, SemanticBlock, 
+    ConnectorCredential, AgentRoleConfig, SemanticBlock,
     Resource, AgentTelemetry
 )
 
@@ -12,6 +12,8 @@ async def seed_initial_data(db: AsyncSession):
         ("llm_local", "Адрес локальной модели (Ollama / vLLM / Hermes) или API-ключ (по умолчанию: http://host.docker.internal:11434)", "http://host.docker.internal:11434"),
         ("wb_mpstats", "MPStats / Wildberries API Token (если пусто — работает открытый поиск новинок WB)", ""),
         ("ozon_api", "Ozon Analytics API Key", ""),
+        ("hh_api", "HeadHunter OAuth access token", ""),
+        ("reddit_api", "Reddit Data API OAuth access token", ""),
         ("proxies", "Пул прокси (HTTP/SOCKS5) для Пчёл-Стражей", ""),
     ]
     for s_name, s_title, s_val in creds_defaults:
@@ -89,6 +91,8 @@ async def seed_initial_data(db: AsyncSession):
             )
         ),
     ]
+
+    roles_data.append(("embedder", "Мультиязычные эмбеддинги (1024 измерения)", "ollama", "bge-m3", ""))
 
     for r_name, r_title, r_prov, r_mod, r_prompt in roles_data:
         existing_role = (await db.execute(select(AgentRoleConfig).where(AgentRoleConfig.role_name == r_name))).scalars().first()
@@ -181,9 +185,16 @@ async def seed_initial_data(db: AsyncSession):
     ]:
         raw.append(("underground", f"Reddit: r/{sub} ({geo})", f"https://www.reddit.com/r/{sub}/new.json?limit=6&raw_json=1", "json_api", geo, [tag, "#Reddit"], temp, {}))
 
-    raw.append(("investments", "Smart-Lab: Все блоги инвесторов РФ", "https://smart-lab.ru/rss/all/", "rss_feed", "RU", ["#StocksRU", "#SmartMoney"], 82.0, {}))
-    for ticker, name in [("MGNT", "Магнит"), ("FIVE", "X5 Retail"), ("GCHE", "Черкизово"), ("ABRD", "Абрау-Дюрсо"), ("AQUA", "Инарктика"), ("AGRO", "Русагро"), ("BELU", "НоваБев")]:
-        raw.append(("investments", f"Smart-Lab: Форум акций {name} ({ticker})", f"https://smart-lab.ru/forum/{ticker}", "html_scraper", "RU", [f"#{ticker}", "#StocksRU"], 78.0, {"item_selector": ".comment_text"}))
+    raw.append(("investments", "Smart-Lab: Все блоги инвесторов РФ", "https://smart-lab.ru/allblog/rss/", "rss_feed", "RU", ["#StocksRU", "#SmartMoney"], 82.0, {}))
+    stock_forums = [
+        ("MGNT", "MGNT", "Магнит"), ("FIVE", "X5", "X5 Retail"), ("GCHE", "GCHE", "Черкизово"),
+        ("ABRD", "ABRD", "Абрау-Дюрсо"), ("AQUA", "AQUA", "Инарктика"), ("AGRO", "RAGR", "Русагро"),
+        ("BELU", "BELU", "НоваБев"),
+    ]
+    for old_ticker, ticker, company in stock_forums:
+        name = f"Smart-Lab: Форум акций {company} ({old_ticker})"
+        raw.append(("investments", name, f"https://smart-lab.ru/forum/{ticker}/rss/",
+                    "rss_feed", "RU", [f"#{ticker}", "#StocksRU"], 78.0, {}))
 
     raw.extend([
         ("investments", "Т-Инвестиции (Пульс): Сентимент розничных инвесторов", "https://t.me/s/tinkoff_invest_official", "telegram_web", "RU", ["#Sentiment", "#StocksRU"], 78.0, {}),
@@ -220,7 +231,9 @@ async def seed_initial_data(db: AsyncSession):
         ("b2b_patents", "ГК ЭФКО (Hi-Food): Сладкие белки и биотехнологии", "https://www.efko.ru/news/", "html_scraper", "RU", ["#Biotech", "#SweetProteins"], 80.0, {"item_selector": "article, p"}),
         ("b2b_patents", "Роспатент (ФИПС): Патентная активность в РФ", "https://rupto.ru/ru/news", "html_scraper", "RU", ["#Patents", "#IP"], 76.0, {"item_selector": ".views-row, article"}),
         ("b2b_patents", "arXiv (Biomolecules): Препринты по белкам и ферментам", "https://export.arxiv.org/rss/q-bio.BM", "rss_feed", "GLOBAL", ["#Science", "#Preprints"], 74.0, {}),
-        ("b2b_patents", "PubMed: Клинические исследования клетчатки и микробиома", "https://pubmed.ncbi.nlm.nih.gov/rss/search/1/?term=prebiotic+fiber+beverage+microbiome", "rss_feed", "GLOBAL", ["#Clinical", "#Fiber"], 78.0, {}),
+        ("b2b_patents", "PubMed: Клинические исследования клетчатки и микробиома", "https://eutils.ncbi.nlm.nih.gov/entrez/eutils", "json_api", "GLOBAL", ["#Clinical", "#Fiber"], 78.0,
+         {"format": "pubmed", "search_text": "(prebiotic OR dietary fiber) AND (beverage OR microbiome)",
+          "independent_source": "pubmed.ncbi.nlm.nih.gov"}),
         ("b2b_patents", "Nature Food: Научные прорывы в индустрии еды", "https://www.nature.com/natfood.rss", "rss_feed", "GLOBAL", ["#Science", "#FoodTech"], 76.0, {}),
         ("b2b_patents", "Journal of Functional Foods: Новые ингредиенты", "https://rss.sciencedirect.com/publication/science/17564646", "rss_feed", "GLOBAL", ["#FunctionalFood", "#Ingredients"], 77.0, {}),
         ("b2b_patents", "GitHub Trending: Открытые ИИ-инструменты", "https://mshibanami.github.io/GitHubTrendingRSS/daily/python.xml", "rss_feed", "GLOBAL", ["#OpenSource", "#AI"], 70.0, {}),
@@ -261,9 +274,81 @@ async def seed_initial_data(db: AsyncSession):
         ("mainstream_media", "CNBC Global Business: Мировой фильтр мейнстрим-СМИ", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10001147", "rss_feed", "GLOBAL", ["#Mainstream", "#GlobalMedia"], 55.0, {}),
     ])
 
-    existing_names = {r.name for r in (await db.execute(select(Resource))).scalars().all()}
-    for b_key, name, url, c_type, geo, tags, temp, cfg in raw:
-        if name not in existing_names:
-            db.add(Resource(block_id=blocks[b_key].id, name=name, url_or_id=url, connector_type=c_type, geo_region=geo, tags=tags, temperature=temp, connector_config=cfg))
+    existing_resources = {r.name: r for r in (await db.scalars(select(Resource))).all()}
+    obsolete_defaults = {
+        "Smart-Lab: Все блоги инвесторов РФ": ("https://smart-lab.ru/rss/all/", "rss_feed", {}),
+        "PubMed: Клинические исследования клетчатки и микробиома": (
+            "https://pubmed.ncbi.nlm.nih.gov/rss/search/1/?term=prebiotic+fiber+beverage+microbiome", "rss_feed", {},
+        ),
+        **{
+            f"Smart-Lab: Форум акций {company} ({old_ticker})": (
+                f"https://smart-lab.ru/forum/{old_ticker}", "html_scraper", {"item_selector": ".comment_text"},
+            )
+            for old_ticker, _, company in stock_forums
+        },
+    }
+    food_navigator_html = {
+        "item_selector": "article.story-item",
+        "link_selector": "a.story-item-text-headline-link",
+        "text_selector": ".story-item-text",
+        "min_text_length": 20,
+        "max_response_bytes": 650_000,
+    }
+    catalog_updates = {
+        "https://2ch.hk/cook/index.json": ("https://2ch.su/di/index.json", "json_api", {"independent_source": "2ch.su"}),
+        "https://2ch.hk/fit/index.json": ("https://2ch.su/fiz/index.json", "json_api", {"independent_source": "2ch.su"}),
+        "https://t.me/s/samokat_15min": ("https://t.me/s/samokatwithlove", "telegram_web", {}),
+        "https://t.me/s/chizhik_official": ("https://t.me/s/chizhikmagazin", "telegram_web", {}),
+        "https://www.fontanka.ru/fontanka.rss": (
+            "https://www.fontanka.ru/rss-feeds/rss.xml", "rss_feed", {},
+        ),
+        "https://www.agroinvestor.ru/rss/": (
+            "https://www.agroinvestor.ru/feed/public-agronews.xml", "rss_feed", {},
+        ),
+        "https://www.foodnavigator.com/Info/FoodNavigator-RSS": (
+            "https://www.foodnavigator.com/arc/outboundfeeds/rss/", "rss_feed", {},
+        ),
+        "https://www.foodnavigator-usa.com/Info/FoodNavigator-USA-RSS": (
+            "https://www.foodnavigator.com/Regions/North-America/", "html_scraper", food_navigator_html,
+        ),
+        "https://www.foodnavigator-asia.com/Info/FoodNavigator-Asia-RSS": (
+            "https://www.foodnavigator.com/Regions/Asia-Pacific/", "html_scraper", food_navigator_html,
+        ),
+        "https://www.foodnavigator-latam.com/Info/FoodNavigator-LATAM-RSS": (
+            "https://www.foodnavigator.com/Regions/Latin-America/", "html_scraper", food_navigator_html,
+        ),
+        "https://rskrf.ru/news/": (
+            "https://rskrf.ru/news/", "html_scraper", {
+                "item_selector": ".article-card__info:has(a.article-card__title)",
+                "link_selector": "a.article-card__title",
+                "text_selector": "a.article-card__title",
+                "date_selector": ".article-card__date",
+                "date_format": "%d.%m.%Y",
+                "min_text_length": 15,
+                "max_response_bytes": 320_000,
+            },
+        ),
+    }
+    corrected_names = {
+        "Двач (2ch.hk): /cook/ (Кулинария и крафтовые смеси)": "Двач (2ch.su): /di/ (Кулинария и крафтовые смеси)",
+        "Двач (2ch.hk): /fit/ (Спортпит, белок и предтрены)": "Двач (2ch.su): /fiz/ (Физкультура и спортпит)",
+    }
+    for b_key, previous_name, url, c_type, geo, tags, temp, cfg in raw:
+        name = corrected_names.get(previous_name, previous_name)
+        if url in catalog_updates:
+            obsolete_defaults[name] = (url, c_type, cfg)
+            url, c_type, cfg = catalog_updates[url]
+        resource = existing_resources.get(name) or existing_resources.get(previous_name)
+        if resource is None:
+            db.add(Resource(block_id=blocks[b_key].id, name=name, url_or_id=url, connector_type=c_type,
+                            geo_region=geo, tags=tags, temperature=temp, connector_config=cfg))
+        elif (resource.url_or_id, resource.connector_type, resource.connector_config or {}) == obsolete_defaults.get(name):
+            resource.name = name
+            resource.url_or_id = url
+            resource.connector_type = c_type
+            resource.connector_config = cfg
+            resource.tags = list(dict.fromkeys((resource.tags or []) + tags))
+            resource.last_content_hash = None
+            resource.cooldown_until = None
 
     await db.commit()
