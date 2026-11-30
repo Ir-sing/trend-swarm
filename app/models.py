@@ -38,6 +38,7 @@ class AgentRoleConfig(Base):
     api_base = Column(String, nullable=True)
     credential_service = Column(String, default="llm_local")
     temperature = Column(Float, default=0.2)
+    timeout_seconds = Column(Float, default=90.0)
     system_prompt = Column(Text, nullable=False)
 
 
@@ -84,6 +85,7 @@ class SwarmBlackboard(Base):
     target_block_types = Column(JSON, nullable=False)
     checked_by_blocks = Column(JSON, default=[])
     confirmations = Column(JSON, default=[])
+    cluster_id = Column(Integer)
     priority_boost = Column(Float, default=1.0)
     status = Column(String, default="ACTIVE")
 
@@ -100,7 +102,31 @@ class BaselineObservation(Base):
     source_name = Column(String, nullable=False)
     author_id = Column(String, nullable=False)
     geo_region = Column(String, default="GLOBAL")
+    source_id = Column(Integer, ForeignKey("resources.id", ondelete="SET NULL"), index=True)
+    document_key = Column(String)
+    content_key = Column(String)
+    source_host = Column(String)
+    evidence_text = Column(Text)
+    evidence_focus = Column(Text)
+    evidence_url = Column(String)
+    is_mainstream = Column(Boolean, default=False)
+    embedding_model = Column(String, index=True)
+    cluster_id = Column(Integer, index=True)
+    trend_id = Column(Integer, ForeignKey("trend_memory.id", ondelete="SET NULL"), index=True)
     is_promoted = Column(Boolean, default=False)
+
+
+class SourceScan(Base):
+    __tablename__ = "source_scans"
+    id = Column(Integer, primary_key=True)
+    source_id = Column(Integer, ForeignKey("resources.id", ondelete="SET NULL"), index=True)
+    scanned_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+
+
+class SourceDocument(Base):
+    __tablename__ = "source_documents"
+    source_id = Column(Integer, ForeignKey("resources.id", ondelete="CASCADE"), primary_key=True)
+    document_key = Column(String, primary_key=True)
 
 
 class TrendMemory(Base):
@@ -111,6 +137,10 @@ class TrendMemory(Base):
     core_essence = Column(Text, nullable=False)
     keywords_multilang = Column(JSON, default=[])
     embedding = Column(Vector(1024), nullable=True)
+    embedding_model = Column(String, index=True)
+    acceleration_2nd = Column(Float)
+    synthesized_at = Column(DateTime(timezone=True))
+    decayed_mentions = Column(Float)
     lifecycle_status = Column(String, default="CALIBRATING_BASELINE")
     first_seen_at = Column(DateTime(timezone=True), default=utcnow)
     last_updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -133,8 +163,8 @@ class MetaInsight(Base):
     linked_trend_codes = Column(JSON, nullable=False)
     pattern_type = Column(String, default="CROSS_INDUSTRY")
     consumer_pain_summary = Column(Text, nullable=False)
-    investment_or_product_thesis = Column(Text, nullable=False)
-    confidence_score = Column(Float, default=0.75)
+    investment_or_product_thesis = Column(Text, nullable=True)
+    confidence_score = Column(Float, nullable=True)
 
 
 class UserAuditLog(Base):
@@ -145,3 +175,15 @@ class UserAuditLog(Base):
     action_type = Column(String, nullable=False)
     target = Column(String, nullable=False)
     details = Column(Text, nullable=False)
+
+
+class MemoryPairReview(Base):
+    __tablename__ = "memory_pair_reviews"
+    first_id = Column(Integer, ForeignKey("trend_memory.id", ondelete="CASCADE"), primary_key=True)
+    second_id = Column(Integer, ForeignKey("trend_memory.id", ondelete="CASCADE"), primary_key=True)
+
+
+class PhenomenonReview(Base):
+    __tablename__ = "phenomenon_reviews"
+    evidence_pair_key = Column(String, primary_key=True)
+    same_phenomenon = Column(Boolean, nullable=False)
