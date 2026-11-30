@@ -1,17 +1,21 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, Request, Body
+from typing import Annotated
+
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
-from sqlalchemy import select, text, delete
+from pydantic import AliasChoices, BaseModel, Field, StringConstraints, field_validator
+from sqlalchemy import select, text, delete, null
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import engine, Base, AsyncSessionLocal, get_db
 from app.models import (
-    SemanticBlock, Resource, AgentRoleConfig, TrendMemory, 
+    SemanticBlock, Resource, AgentRoleConfig, TrendMemory,
     ConnectorCredential, AgentTelemetry, SwarmBlackboard, MetaInsight, UserAuditLog
 )
 from app.seed import seed_initial_data
-from app.swarm_worker import swarm_controller, utcnow
+from app.connectors import ResourceConnectorEngine
+from app.swarm_worker import swarm_controller, utcnow, next_trend_code
+from app.llm_router import DynamicModelRouter, ModelUnavailable
 from app.math_engine import TrendMathEngine
 
 
@@ -28,12 +32,51 @@ async def lifespan(app: FastAPI):
         await conn.execute(text("ALTER TABLE resources ADD COLUMN IF NOT EXISTS last_content_hash VARCHAR"))
         await conn.execute(text("ALTER TABLE trend_memory ADD COLUMN IF NOT EXISTS velocity FLOAT DEFAULT 0.0"))
         await conn.execute(text("ALTER TABLE trend_memory ADD COLUMN IF NOT EXISTS z_score FLOAT DEFAULT 0.0"))
+        for ddl in (
+            "ALTER TABLE agent_role_configs ADD COLUMN IF NOT EXISTS timeout_seconds FLOAT DEFAULT 90.0",
+            "ALTER TABLE trend_memory ADD COLUMN IF NOT EXISTS embedding_model VARCHAR",
+            "ALTER TABLE trend_memory ADD COLUMN IF NOT EXISTS acceleration_2nd FLOAT",
+            "ALTER TABLE trend_memory ADD COLUMN IF NOT EXISTS synthesized_at TIMESTAMPTZ",
+            "ALTER TABLE trend_memory ADD COLUMN IF NOT EXISTS decayed_mentions FLOAT",
+            "CREATE INDEX IF NOT EXISTS ix_trend_memory_embedding_model ON trend_memory (embedding_model)",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS source_id INTEGER REFERENCES resources(id) ON DELETE SET NULL",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS trend_id INTEGER REFERENCES trend_memory(id) ON DELETE SET NULL",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS document_key VARCHAR",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS content_key VARCHAR",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS source_host VARCHAR",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS evidence_text TEXT",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS evidence_focus TEXT",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS evidence_url VARCHAR",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS is_mainstream BOOLEAN",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS embedding_model VARCHAR",
+            "ALTER TABLE baseline_observations ADD COLUMN IF NOT EXISTS cluster_id INTEGER",
+            "CREATE INDEX IF NOT EXISTS ix_baseline_observations_embedding_model ON baseline_observations (embedding_model)",
+            "CREATE INDEX IF NOT EXISTS ix_baseline_observations_cluster_id ON baseline_observations (cluster_id)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS baseline_source_document_cluster ON baseline_observations (source_id, document_key, cluster_id)",
+            "CREATE SEQUENCE IF NOT EXISTS hive_trend_code_seq",
+            "ALTER TABLE swarm_blackboard ADD COLUMN IF NOT EXISTS cluster_id INTEGER",
+            "ALTER TABLE meta_insights ALTER COLUMN investment_or_product_thesis DROP NOT NULL",
+            "ALTER TABLE meta_insights ALTER COLUMN confidence_score DROP DEFAULT",
+        ):
+            await conn.execute(text(ddl))
+        # Keep the sequence ahead of codes from older versions and of previously deleted codes.
+        await conn.execute(text("""
+            SELECT setval('hive_trend_code_seq', GREATEST(
+                (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM hive_trend_code_seq),
+                COALESCE((SELECT max(substring(code FROM '^HIVE-([0-9]+)$')::bigint) + 1
+                          FROM trend_memory WHERE code ~ '^HIVE-[0-9]+$'), 1)
+            ), false)
+        """))
     async with AsyncSessionLocal() as db:
         await seed_initial_data(db)
         await log_user_action(db, "SYSTEM", "SERVER_START", "Проект Улей", "Сервер запущен, все 7 разделов API и POST-шлюз Гермеса активны")
     await swarm_controller.start(scout_count=4)
-    yield
-    await swarm_controller.stop()
+    try:
+        yield
+    finally:
+        await swarm_controller.stop()
+        await ResourceConnectorEngine.close()
+        await engine.dispose()
 
 
 app = FastAPI(title="Проект «Улей». Поиск трендов и API Гермеса", lifespan=lifespan)
@@ -54,7 +97,9 @@ class RoleConfigSchema(BaseModel):
     provider: str
     model_name: str
     api_base: str | None = None
+    credential_service: str = "llm_local"
     temperature: float = 0.2
+    timeout_seconds: float = Field(default=90.0, ge=1, le=300)
     system_prompt: str
 
 
@@ -78,6 +123,71 @@ class ResourceCreateSchema(BaseModel):
 # =====================================================================
 # РАЗДЕЛ 1. ОТКРЫТЫЙ READ/WRITE API ДЛЯ ГЕРМЕСА (POST & GET)
 # =====================================================================
+NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Confidence = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+MeasuredAcceleration = Annotated[float, Field(allow_inf_nan=False)]
+
+
+def comma_separated(value):
+    return [part.strip() for part in value.split(",") if part.strip()] if isinstance(value, str) else value
+
+
+class HermesInsightImport(BaseModel):
+    title: NonBlank = Field(validation_alias=AliasChoices("title", "name", "topic", "heading"))
+    consumer_pain_summary: NonBlank = Field(
+        validation_alias=AliasChoices("consumer_pain_summary", "summary", "description", "essence", "content", "text")
+    )
+    investment_or_product_thesis: NonBlank | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "investment_or_product_thesis", "investment_thesis", "thesis", "insight", "recommendation", "conclusion"
+        ),
+    )
+    linked_trend_codes: list[NonBlank] = Field(
+        default_factory=list, validation_alias=AliasChoices("linked_trend_codes", "linked_codes", "trends", "codes")
+    )
+    pattern_type: NonBlank = "HERMES_INGEST"
+    confidence_score: Confidence | None = Field(
+        default=None, validation_alias=AliasChoices("confidence_score", "confidence", "score")
+    )
+
+    @field_validator("linked_trend_codes", mode="before")
+    @classmethod
+    def normalize_codes(cls, value):
+        return comma_separated(value)
+
+    @field_validator("confidence_score", mode="before")
+    @classmethod
+    def validate_score(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("confidence_score должен быть числом от 0 до 1")
+        return value
+
+
+class HermesTrendImport(BaseModel):
+    title: NonBlank = Field(validation_alias=AliasChoices("title", "name"))
+    core_essence: NonBlank = Field(validation_alias=AliasChoices("core_essence", "essence", "summary", "text"))
+    keywords_multilang: list[NonBlank] = Field(
+        default_factory=list, validation_alias=AliasChoices("keywords_multilang", "keywords", "tags")
+    )
+    origin_geo: NonBlank | None = None
+    geo_spread: list[NonBlank] = Field(default_factory=list)
+    lifecycle_status: NonBlank = "CALIBRATING_BASELINE"
+    acceleration_rate: MeasuredAcceleration | None = None
+
+    @field_validator("keywords_multilang", "geo_spread", mode="before")
+    @classmethod
+    def normalize_list(cls, value):
+        return comma_separated(value)
+
+    @field_validator("acceleration_rate", mode="before")
+    @classmethod
+    def validate_acceleration(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("acceleration_rate должен быть числом")
+        return value
+
+
 @app.post("/api/memory/meta-insights", tags=["1. Hermes Read/Write API"])
 @app.post("/api/hermes/ingest-insight", tags=["1. Hermes Read/Write API"])
 @app.post("/api/ingest-insight", tags=["1. Hermes Read/Write API"])
@@ -87,61 +197,17 @@ class ResourceCreateSchema(BaseModel):
 @app.post("/api/insights", tags=["1. Hermes Read/Write API"])
 async def hermes_write_meta_insight(
     request: Request,
-    payload: dict = Body(...),
+    payload: HermesInsightImport,
     db: AsyncSession = Depends(get_db)
 ):
-    """Принимает POST-запись инсайта от Гермеса на /api/memory/meta-insights и все пути /api/hermes/*"""
-    title = (
-        payload.get("title")
-        or payload.get("name")
-        or payload.get("topic")
-        or payload.get("heading")
-        or "Инсайт от агента Гермес"
-    )
-    summary = (
-        payload.get("consumer_pain_summary")
-        or payload.get("summary")
-        or payload.get("description")
-        or payload.get("essence")
-        or payload.get("content")
-        or payload.get("text")
-        or str(payload)
-    )
-    thesis = (
-        payload.get("investment_or_product_thesis")
-        or payload.get("investment_thesis")
-        or payload.get("thesis")
-        or payload.get("insight")
-        or payload.get("recommendation")
-        or payload.get("conclusion")
-        or "Структурированный вывод записан агентом Гермес."
-    )
-    codes = (
-        payload.get("linked_trend_codes")
-        or payload.get("linked_codes")
-        or payload.get("trends")
-        or payload.get("codes")
-        or []
-    )
-    if isinstance(codes, str):
-        codes = [c.strip() for c in codes.split(",") if c.strip()]
-
-    score = float(payload.get("confidence_score") or payload.get("confidence") or payload.get("score") or 0.9)
-
-    new_insight = MetaInsight(
-        title=str(title)[:200],
-        linked_trend_codes=codes if isinstance(codes, list) else [],
-        pattern_type=str(payload.get("pattern_type", "HERMES_INGEST")),
-        consumer_pain_summary=str(summary),
-        investment_or_product_thesis=str(thesis),
-        confidence_score=score
-    )
+    """Сохраняет переданный Гермесом инсайт и его оценку, если она была передана."""
+    new_insight = MetaInsight(**payload.model_dump(exclude={"title"}), title=payload.title[:200])
     db.add(new_insight)
     await db.commit()
     await db.refresh(new_insight)
 
     client_ip = request.client.host if request.client else "Hermes"
-    await log_user_action(db, f"Hermes ({client_ip})", "HERMES_WRITE_INSIGHT", str(title)[:80], "Инсайт успешно записан в таблицу meta_insights")
+    await log_user_action(db, f"Hermes ({client_ip})", "HERMES_WRITE_INSIGHT", new_insight.title[:80], "Инсайт успешно записан в таблицу meta_insights")
 
     return {
         "status": "ok",
@@ -156,31 +222,36 @@ async def hermes_write_meta_insight(
 @app.post("/memory/trends", tags=["1. Hermes Read/Write API"])
 async def hermes_write_trend(
     request: Request,
-    payload: dict = Body(...),
+    payload: HermesTrendImport,
     db: AsyncSession = Depends(get_db)
 ):
-    """Разрешает прямую POST-запись нового тренда в таблицу trend_memory"""
-    title = str(payload.get("title") or payload.get("name") or "Тренд от Гермеса")[:150]
-    essence = str(payload.get("core_essence") or payload.get("essence") or payload.get("summary") or payload.get("text") or title)
-    keywords = payload.get("keywords_multilang") or payload.get("keywords") or payload.get("tags") or []
-    if isinstance(keywords, str):
-        keywords = [k.strip() for k in keywords.split(",") if k.strip()]
-
-    count_all = len((await db.execute(select(TrendMemory.id))).scalars().all())
-    vec = TrendMathEngine.compute_multilang_vector(f"{title} {' '.join(keywords)}")
-    now_iso = utcnow().isoformat()
-
+    """Сохраняет описание тренда, отправленное Гермесом."""
+    title, essence = payload.title[:150], payload.core_essence
+    try:
+        embedding_model, vec = await DynamicModelRouter.get_semantic_embedding(db, f"{title}. {essence}")
+    except ModelUnavailable:
+        # У Гермеса можно принять факт при недоступном эмбеддере. Индексация повторится.
+        embedding_model, vec = None, None
+    now = utcnow()
+    geo = payload.geo_spread or ([payload.origin_geo] if payload.origin_geo else [])
     new_tr = TrendMemory(
-        code=f"HIVE-{count_all + 1:04d}",
+        code=await next_trend_code(db),
         title=title,
         core_essence=essence,
-        keywords_multilang=keywords if isinstance(keywords, list) else [],
+        keywords_multilang=payload.keywords_multilang,
         embedding=vec,
-        origin_geo=str(payload.get("origin_geo", "GLOBAL")),
-        geo_spread=payload.get("geo_spread", ["GLOBAL"]),
-        lifecycle_status=str(payload.get("lifecycle_status", "ACCELERATING")),
-        acceleration_rate=float(payload.get("acceleration_rate", 1.0)),
-        delta_history=[{"timestamp": now_iso, "date": utcnow().strftime("%Y-%m-%d %H:%M"), "source": "Hermes", "author": "Hermes", "event": essence[:240]}]
+        embedding_model=embedding_model,
+        origin_geo=payload.origin_geo if payload.origin_geo is not None else null(),
+        geo_spread=geo,
+        lifecycle_status=payload.lifecycle_status,
+        acceleration_rate=payload.acceleration_rate if payload.acceleration_rate is not None else null(),
+        velocity=null(),
+        z_score=null(),
+        unique_authors_count=0,
+        delta_history=[{
+            "timestamp": now.isoformat(), "date": now.strftime("%Y-%m-%d %H:%M"),
+            "source": "Hermes", "event": essence[:500], "evidence_type": "hermes_import",
+        }],
     )
     db.add(new_tr)
     await db.commit()
@@ -196,15 +267,15 @@ async def hermes_write_trend(
 async def hermes_get_digest(request: Request, limit: int = 10, only_accelerating: bool = False, db: AsyncSession = Depends(get_db)):
     stmt = select(TrendMemory).where(TrendMemory.lifecycle_status != "IGNORED_NOISE")
     if only_accelerating:
-        stmt = stmt.where(TrendMemory.acceleration_rate > 0)
-    stmt = stmt.order_by(TrendMemory.acceleration_rate.desc(), TrendMemory.last_updated_at.desc()).limit(limit)
+        stmt = stmt.where(TrendMemory.lifecycle_status == "ACCELERATING")
+    stmt = stmt.order_by(TrendMemory.acceleration_2nd.desc().nullslast(), TrendMemory.decayed_mentions.desc().nullslast(), TrendMemory.last_updated_at.desc()).limit(limit)
     trends = (await db.execute(stmt)).scalars().all()
     metas = (await db.execute(select(MetaInsight).order_by(MetaInsight.created_at.desc()).limit(limit))).scalars().all()
 
     client_ip = request.client.host if request.client else "Hermes"
     await log_user_action(db, f"Hermes ({client_ip})", "HERMES_DIGEST_PULL", f"limit={limit}", f"Отдано {len(trends)} трендов и {len(metas)} инсайтов")
 
-    rag_lines = [f"[{t.code}] (Ускорение: {t.acceleration_rate}x, Z={t.z_score}σ, Гео={t.geo_spread}): {t.title} — {t.core_essence}" for t in trends]
+    rag_lines = [f"[{t.code}] (Ускорение: {t.acceleration_2nd}, Z={t.z_score}, Гео={t.geo_spread}): {t.title} — {t.core_essence}" for t in trends]
     return {
         "project": "Проект Улей. Поиск трендов",
         "trends_count": len(trends),
@@ -213,8 +284,8 @@ async def hermes_get_digest(request: Request, limit: int = 10, only_accelerating
         "trends": [{
             "code": t.code, "title": t.title, "essence": t.core_essence,
             "keywords": t.keywords_multilang, "status": t.lifecycle_status,
-            "acceleration_rate": t.acceleration_rate, "z_score": t.z_score, "velocity": t.velocity,
-            "geo_spread": t.geo_spread, "sources_count": len(t.delta_history or []),
+            "acceleration_rate": t.acceleration_rate, "acceleration_2nd": t.acceleration_2nd, "z_score": t.z_score, "velocity": t.velocity,
+            "geo_spread": t.geo_spread, "sources_count": len({event.get("source_host") or event.get("source") for event in (t.delta_history or []) if event.get("source") and event.get("evidence_type") != "hermes_import"}),
             "latest_events": (t.delta_history or [])[-3:]
         } for t in trends],
         "cross_dependencies": [{
@@ -227,13 +298,19 @@ async def hermes_get_digest(request: Request, limit: int = 10, only_accelerating
 @app.get("/api/hermes/search", tags=["1. Hermes Read/Write API"])
 @app.get("/api/search", tags=["1. Hermes Read/Write API"])
 async def hermes_semantic_rag_search(request: Request, q: str, limit: int = 7, db: AsyncSession = Depends(get_db)):
-    q_vec = TrendMathEngine.compute_multilang_vector(q)
+    if not q.strip():
+        raise HTTPException(422, "Запрос должен содержать текст")
+    try:
+        embedding_model, q_vec = await DynamicModelRouter.get_semantic_embedding(db, q)
+    except ModelUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     dist_col = TrendMemory.embedding.cosine_distance(q_vec).label("dist")
     stmt = (
         select(TrendMemory, dist_col)
-        .where(TrendMemory.lifecycle_status != "IGNORED_NOISE")
+        .where(TrendMemory.lifecycle_status != "IGNORED_NOISE",
+               TrendMemory.embedding_model == embedding_model, dist_col < TrendMathEngine.MATCH_DISTANCE)
         .order_by(dist_col)
-        .limit(limit)
+        .limit(max(1, min(limit, 100)))
     )
     rows = (await db.execute(stmt)).all()
     client_ip = request.client.host if request.client else "Hermes"
@@ -304,7 +381,7 @@ async def scale_swarm_scouts(request: Request, scout_count: int, db: AsyncSessio
 @app.get("/api/memory/trends", tags=["3. Соты Памяти"])
 @app.get("/memory/trends", tags=["3. Соты Памяти"])
 async def get_trends(status: str | None = None, db: AsyncSession = Depends(get_db)):
-    stmt = select(TrendMemory).order_by(TrendMemory.acceleration_rate.desc(), TrendMemory.last_updated_at.desc())
+    stmt = select(TrendMemory).order_by(TrendMemory.acceleration_2nd.desc().nullslast(), TrendMemory.decayed_mentions.desc().nullslast(), TrendMemory.last_updated_at.desc())
     if status:
         stmt = stmt.where(TrendMemory.lifecycle_status == status)
     else:
@@ -315,13 +392,14 @@ async def get_trends(status: str | None = None, db: AsyncSession = Depends(get_d
         "keywords_multilang": r.keywords_multilang, "lifecycle_status": r.lifecycle_status,
         "origin_geo": r.origin_geo, "geo_spread": r.geo_spread,
         "unique_authors_count": r.unique_authors_count, "velocity": r.velocity,
-        "z_score": r.z_score, "acceleration_rate": r.acceleration_rate,
+        "z_score": r.z_score, "acceleration_rate": r.acceleration_rate, "acceleration_2nd": r.acceleration_2nd,
         "is_in_mainstream_media": r.is_in_mainstream_media, "delta_history": r.delta_history
     } for r in rows]
 
 
 @app.post("/api/memory/clear", tags=["3. Соты Памяти"])
 async def clear_memory_comb(request: Request, db: AsyncSession = Depends(get_db)):
+    await db.execute(text("SELECT pg_advisory_xact_lock(76393160)"))
     await db.execute(delete(TrendMemory))
     await db.execute(delete(MetaInsight))
     await db.execute(delete(SwarmBlackboard))
@@ -433,7 +511,7 @@ async def get_models(db: AsyncSession = Depends(get_db)):
 async def save_model(request: Request, payload: RoleConfigSchema, db: AsyncSession = Depends(get_db)):
     m = (await db.execute(select(AgentRoleConfig).where(AgentRoleConfig.role_name == payload.role_name))).scalars().first()
     if m:
-        for k, v in payload.model_dump().items():
+        for k, v in payload.model_dump(exclude_unset=True).items():
             setattr(m, k, v)
     else:
         db.add(AgentRoleConfig(**payload.model_dump()))
@@ -546,13 +624,14 @@ async def admin_dashboard():
                         <option value="rss_feed">rss_feed (RSS / Atom)</option>
                         <option value="html_scraper">html_scraper (HTML по селектору)</option>
                         <option value="telegram_web">telegram_web (t.me/s/...)</option>
-                        <option value="json_api">json_api (Reddit / 2ch JSON)</option>
+                        <option value="json_api">json_api (Reddit / 2ch / PubMed)</option>
                         <option value="hh_vacancies">hh_vacancies (API HH.ru)</option>
                         <option value="wb_mpstats">wb_mpstats (WB / MPStats)</option>
                     </select>
                 </div>
                 <div>Гео-регион:<input id="new-res-geo" value="RU"></div>
                 <div>Теги (через запятую):<input id="new-res-tags" value="#Custom, #Trends"></div>
+            <textarea id="new-res-config" rows="2" placeholder='Настройки коннектора (JSON), например {"item_selector":"article"}'></textarea>
             </div>
             <button class="btn btn-green" onclick="addNewResource()">➕ Добавить ресурс в ротацию</button>
         </div>
@@ -599,75 +678,80 @@ async def admin_dashboard():
             loadTrends();
         }
     }
+    function html(value) {
+        return String(value ?? '').replace(/[&<>"']/g, char => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        })[char]);
+    }
     async function loadSwarmStatus() {
         const res = await fetch('/api/swarm/status');
         const data = await res.json();
-        document.getElementById('swarm-indicator').innerHTML = data.is_running 
-            ? `<span style="color:#10b981;">● УЛЕЙ АКТИВЕН 24/7 (Разведчиц и Фуражиров: ${data.scout_count} + Королева + Приёмщица + Страж)</span>` 
+        document.getElementById('swarm-indicator').innerHTML = data.is_running
+            ? `<span style="color:#10b981;">● УЛЕЙ АКТИВЕН 24/7 (Разведчиц и Фуражиров: ${data.scout_count} + Королева + Приёмщица + Страж)</span>`
             : '<span style="color:#ef4444;">● УЛЕЙ НА ПАУЗЕ</span>';
         document.getElementById('agents-tbody').innerHTML = data.agents.map(a => `
-            <tr><td><b>🐝 ${a.agent_id}</b></td><td><span class="badge badge-role">${a.agent_type}</span></td><td><span class="badge">${a.state}</span></td><td>${a.current_resource}</td><td>${a.current_action}</td><td>${a.items_processed}</td></tr>
+            <tr><td><b>🐝 ${html(a.agent_id)}</b></td><td><span class="badge badge-role">${html(a.agent_type)}</span></td><td><span class="badge">${html(a.state)}</span></td><td>${html(a.current_resource)}</td><td>${html(a.current_action)}</td><td>${a.items_processed}</td></tr>
         `).join('');
         const bb = data.blackboard || [];
         document.getElementById('blackboard-container').innerHTML = bb.length ? bb.map(b => `
             <div class="card" style="padding:10px 14px;">
-                <b>Источник танца: ${b.source_resource_name}</b> <span class="badge">Ключи: ${(b.search_queries || []).join(', ')}</span>
+                <b>Источник танца: ${html(b.source_resource_name)}</b> <span class="badge">Ключи: ${html((b.search_queries || []).join(', '))}</span>
                 <span class="badge">Проверено блоков: ${(b.checked_by_blocks || []).length} / ${(b.target_block_types || []).length}</span>
-                <div style="font-size:12.5px; color:#cbd5e1; margin-top:4px;">${b.signal_summary}</div>
+                <div style="font-size:12.5px; color:#cbd5e1; margin-top:4px;">${html(b.signal_summary)}</div>
             </div>
-        `).join('') : '<small style="color:#94a3b8;">Все текущие сигнальные танцы уже разобраны Фуражирами и переданы в Соты Памяти.</small>';
+        `).join('') : '<small style="color:#94a3b8;">Нет активных запросов по сигналам.</small>';
     }
     async function loadMetaInsights() {
         const items = await (await fetch('/api/memory/meta-insights')).json();
         document.getElementById('meta-container').innerHTML = items.length ? items.map(m => `
             <div class="card" style="border-left-color:#10b981;">
-                <b>💡 ${m.title}</b> <span class="badge">${m.pattern_type}</span> <span class="badge">Связанные соты: ${(m.linked_trend_codes || []).join(', ')}</span>
-                <p style="white-space:pre-line;"><b>Суть / Контекст:</b>\n${m.consumer_pain_summary}</p>
-                <p style="color:#34d399;"><b>Инвестиционный / продуктовый вывод:</b> ${m.investment_or_product_thesis}</p>
+                <b>💡 ${html(m.title)}</b> <span class="badge">${html(m.pattern_type)}</span> <span class="badge">Связанные соты: ${html((m.linked_trend_codes || []).join(', '))}</span>
+                <p style="white-space:pre-line;"><b>Суть / Контекст:</b>\n${html(m.consumer_pain_summary)}</p>
+                <p style="color:#34d399;"><b>Инвестиционный / продуктовый вывод:</b> ${html(m.investment_or_product_thesis)}</p>
             </div>
         `).join('') : '<p>Ожидание записи инсайтов от Гермеса или Пчелы-Приёмщицы...</p>';
     }
     async function loadTrends() {
         const trends = await (await fetch('/api/memory/trends')).json();
         document.getElementById('trends-container').innerHTML = trends.length ? trends.map(t => {
-            const statusLabel = t.lifecycle_status === 'CALIBRATING_BASELINE' ? '⏳ ЗАМЕР БАЗЫ (0.0x)' :
+            const statusLabel = t.lifecycle_status === 'CALIBRATING_BASELINE' ? '⏳ ЗАМЕР БАЗЫ' :
                                 t.lifecycle_status === 'ACCELERATING' ? '🔥 УСКОРЯЕТСЯ К БАЗЕ' :
                                 t.lifecycle_status === 'MAINSTREAM_PRICED_IN' ? '📰 УЖЕ В СМИ' : t.lifecycle_status;
             return `
             <div class="card">
                 <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <b>[${t.code}] ${t.title}</b>
+                    <b>[${html(t.code)}] ${html(t.title)}</b>
                     <div>
-                        <span class="badge" style="background:${t.acceleration_rate > 0 ? '#10b981' : '#475569'}">⚡ Ускорение: ${t.acceleration_rate}x (Z: ${t.z_score || 0}σ | V: ${t.velocity || 0})</span>
-                        <span class="badge">${statusLabel}</span>
-                        <span class="badge">Гео: ${(t.geo_spread || []).join(', ')}</span>
-                        <button class="btn btn-red" style="padding:3px 8px; font-size:11px;" onclick="ignoreTrend('${t.code}')">В игнор</button>
+                        <span class="badge" style="background:${t.acceleration_rate > 0 ? '#10b981' : '#475569'}">Ускорение: ${t.acceleration_2nd ?? '—'} (Z: ${t.z_score ?? '—'} | V: ${t.velocity ?? '—'})</span>
+                        <span class="badge">${html(statusLabel)}</span>
+                        <span class="badge">Гео: ${html((t.geo_spread || []).join(', '))}</span>
+                        <button class="btn btn-red" style="padding:3px 8px; font-size:11px;" data-code="${html(t.code)}" onclick="ignoreTrend(this.dataset.code)">В игнор</button>
                     </div>
                 </div>
-                <p style="white-space:pre-line; margin:10px 0;">${t.core_essence}</p>
-                <small style="color:#94a3b8;">Ключевые термины: ${(t.keywords_multilang || []).join(', ')} | Замеров в истории: ${(t.delta_history || []).length} (Источник: ${t.delta_history && t.delta_history[0] ? t.delta_history[0].source : '-'})</small>
+                <p style="white-space:pre-line; margin:10px 0;">${html(t.core_essence)}</p>
+                <small style="color:#94a3b8;">Ключевые термины: ${html((t.keywords_multilang || []).join(', '))} | Замеров в истории: ${(t.delta_history || []).length} (Источник: ${html(t.delta_history && t.delta_history[0] ? t.delta_history[0].source : '-')})</small>
             </div>`;
         }).join('') : '<p>Соты Памяти чисты. Пчёлы-Разведчицы собирают данные...</p>';
     }
-    async function ignoreTrend(code) { await fetch(`/api/memory/trends/${code}?status=IGNORED_NOISE`, {method: 'PATCH'}); loadTrends(); }
+    async function ignoreTrend(code) { await fetch(`/api/memory/trends/${encodeURIComponent(code)}?status=IGNORED_NOISE`, {method: 'PATCH'}); loadTrends(); }
     async function loadResources() {
         const data = await (await fetch('/api/resources')).json();
         document.getElementById('res-count').innerText = data.resources.length;
         if (data.blocks && data.blocks.length) {
-            document.getElementById('new-res-block').innerHTML = data.blocks.map(b => `<option value="${b.id}">${b.name}</option>`).join('');
+            document.getElementById('new-res-block').innerHTML = data.blocks.map(b => `<option value="${b.id}">${html(b.name)}</option>`).join('');
         }
         document.getElementById('creds-container').innerHTML = data.credentials.map(c => `
             <div class="card" style="display:flex; gap:10px; align-items:center;">
-                <div style="flex:1;"><b>${c.title}</b></div>
-                <input id="cred-${c.service_name}" value="${c.api_key_or_token}" placeholder="URL локальной модели или токен..." style="margin:0; flex:2;">
-                <button class="btn btn-blue" onclick="saveCred('${c.service_name}', '${c.title}')">Сохранить</button>
+                <div style="flex:1;"><b>${html(c.title)}</b></div>
+                <input id="cred-${html(c.service_name)}" value="${html(c.api_key_or_token)}" placeholder="URL локальной модели или токен..." style="margin:0; flex:2;">
+                <button class="btn btn-blue" data-service="${html(c.service_name)}" data-title="${html(c.title)}" onclick="saveCred(this.dataset.service, this.dataset.title)">Сохранить</button>
             </div>
         `).join('');
         document.getElementById('resources-tbody').innerHTML = data.resources.map(r => `
-            <tr><td>🍯 <b>${r.temperature}°</b></td><td><b>${r.name}</b><br><small style="color:#94a3b8;">${r.url_or_id}</small></td>
-            <td><span class="badge badge-role">${r.geo_region}</span> ${(r.tags || []).map(t => `<span class="badge">${t}</span>`).join('')}</td>
-            <td><span class="badge">${r.connector_type}</span></td><td><span class="badge">${r.health_status}</span></td>
-            <td>${r.locked_by_agent || '-'}</td>
+            <tr><td>🍯 <b>${r.temperature}°</b></td><td><b>${html(r.name)}</b><br><small style="color:#94a3b8;">${html(r.url_or_id)}</small></td>
+            <td><span class="badge badge-role">${html(r.geo_region)}</span> ${(r.tags || []).map(t => `<span class="badge">${html(t)}</span>`).join('')}</td>
+            <td><span class="badge">${html(r.connector_type)}</span></td><td><span class="badge" title="${html(r.last_error || '')}">${html(r.health_status)}</span></td>
+            <td>${html(r.locked_by_agent || '-')}</td>
             <td style="display:flex; gap:6px;">
                 <button class="btn ${r.is_active ? 'btn-green' : 'btn-red'}" onclick="toggleRes(${r.id})">${r.is_active ? 'Вкл' : 'Выкл'}</button>
                 <button class="btn btn-red" onclick="deleteRes(${r.id})">✕</button>
@@ -676,7 +760,15 @@ async def admin_dashboard():
     }
     async function addNewResource() {
         const tagsRaw = document.getElementById('new-res-tags').value;
+        let connectorConfig;
+        try {
+            connectorConfig = JSON.parse(document.getElementById('new-res-config').value || '{}');
+        } catch {
+            alert('Настройки коннектора должны быть корректным JSON.');
+            return;
+        }
         const payload = {
+            connector_config: connectorConfig,
             block_id: parseInt(document.getElementById('new-res-block').value),
             name: document.getElementById('new-res-name').value,
             url_or_id: document.getElementById('new-res-url').value,
@@ -702,17 +794,25 @@ async def admin_dashboard():
     async function loadModels() {
         const models = await (await fetch('/api/models')).json();
         document.getElementById('models-container').innerHTML = models.map(m => `
-            <div class="card"><h4>${m.title} (${m.role_name})</h4>
-            Провайдер (ollama / vllm / openrouter): <input id="prov-${m.role_name}" value="${m.provider}">
-            Модель: <input id="mod-${m.role_name}" value="${m.model_name}">
-            Промпт: <textarea id="pr-${m.role_name}" rows="6">${m.system_prompt}</textarea>
-            <button class="btn btn-blue" onclick="saveModel('${m.role_name}', '${m.title}')">Сохранить на лету</button></div>
+            <div class="card"><h4>${html(m.title)} (${html(m.role_name)})</h4>
+            Провайдер (ollama / vllm / openrouter): <input id="prov-${html(m.role_name)}" value="${html(m.provider)}">
+            Модель: <input id="mod-${html(m.role_name)}" value="${html(m.model_name)}">
+            Адрес API: <input id="base-${html(m.role_name)}" value="${html(m.api_base || '')}">
+            Подключение: <input id="service-${html(m.role_name)}" value="${html(m.credential_service || 'llm_local')}">
+            Температура: <input id="temp-${html(m.role_name)}" type="number" min="0" max="2" step="0.1" value="${m.temperature ?? 0.2}">
+            Таймаут (сек.): <input id="timeout-${html(m.role_name)}" type="number" min="1" max="300" value="${m.timeout_seconds ?? 90}">
+            Промпт: <textarea id="pr-${html(m.role_name)}" rows="6">${html(m.system_prompt)}</textarea>
+            <button class="btn btn-blue" data-role="${html(m.role_name)}" data-title="${html(m.title)}" onclick="saveModel(this.dataset.role, this.dataset.title)">Сохранить на лету</button></div>
         `).join('');
     }
     async function saveModel(role_name, title) {
         await fetch('/api/models', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
             role_name, title, provider: document.getElementById('prov-' + role_name).value,
-            model_name: document.getElementById('mod-' + role_name).value, system_prompt: document.getElementById('pr-' + role_name).value
+            model_name: document.getElementById('mod-' + role_name).value,
+            api_base: document.getElementById('base-' + role_name).value || null,
+            credential_service: document.getElementById('service-' + role_name).value,
+            temperature: Number(document.getElementById('temp-' + role_name).value),
+            timeout_seconds: Number(document.getElementById('timeout-' + role_name).value), system_prompt: document.getElementById('pr-' + role_name).value
         })});
         alert('Обновлено!');
     }
@@ -721,10 +821,10 @@ async def admin_dashboard():
         document.getElementById('logs-tbody').innerHTML = logs.map(l => `
             <tr>
                 <td><small>${new Date(l.created_at).toLocaleString('ru-RU')}</small></td>
-                <td><b>${l.actor}</b></td>
-                <td><span class="badge badge-role">${l.action_type}</span></td>
-                <td>${l.target}</td>
-                <td>${l.details}</td>
+                <td><b>${html(l.actor)}</b></td>
+                <td><span class="badge badge-role">${html(l.action_type)}</span></td>
+                <td>${html(l.target)}</td>
+                <td>${html(l.details)}</td>
             </tr>
         `).join('');
     }
