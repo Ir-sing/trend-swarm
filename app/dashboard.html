@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Тренды — Улей</title>
+<style>
+:root {
+    color-scheme: dark;
+    --bg: #131814;
+    --panel: #1c241e;
+    --border: #343e34;
+    --text: #f3efe5;
+    --quiet: #b6c1b3;
+    --accent: #edbf7f;
+    --green: #b2cf9f;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--text);
+    background: var(--bg);
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; }
+button, input, a { font: inherit; }
+button { cursor: pointer; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 5px; }
+.shell { width: min(1184px, calc(100% - 80px)); margin: auto; }
+header { border-bottom: 1px solid var(--border); }
+.topbar { display: flex; justify-content: space-between; align-items: center; min-height: 73px; gap: 16px; }
+.brand { display: flex; align-items: center; gap: 11px; color: var(--text); font-size: 20px; font-weight: 720; letter-spacing: -.035em; text-decoration: none; }
+.brand-mark { width: 28px; height: 27px; background: var(--accent); color: #23251c; clip-path: polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%); display: grid; place-items: center; }
+.brand-mark::after { content: ""; width: 10px; height: 10px; border: 2px solid currentColor; border-radius: 50%; }
+.toolbar { display: flex; align-items: center; gap: 20px; }
+.running { color: var(--quiet); font-size: 13px; white-space: nowrap; }
+.running::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--accent); vertical-align: 1px; }
+.running.active::before { background: var(--green); }
+.settings { color: var(--text); text-decoration: none; border: 1px solid var(--border); padding: 8px 15px; border-radius: 9px; font-size: 14px; }
+.settings:hover { border-color: var(--accent); }
+main { padding-top: 63px; padding-bottom: 80px; }
+h1 { margin: 0 0 12px; font-size: clamp(42px, 6vw, 72px); letter-spacing: -.067em; font-weight: 725; line-height: 1; }
+.intro { color: var(--quiet); font-size: 17px; margin: 0; }
+.feed-tools { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-top: 38px; margin-bottom: 26px; }
+.filters { display: flex; gap: 5px; flex-wrap: wrap; padding: 4px; border: 1px solid var(--border); border-radius: 11px; }
+.filter { border: 0; border-radius: 7px; padding: 7px 14px; color: var(--quiet); background: transparent; font-size: 14px; white-space: nowrap; }
+.filter[aria-pressed="true"] { color: var(--text); background: #333f32; }
+.filter:hover { color: var(--text); }
+.search { color: var(--text); background: #171e19; border: 1px solid var(--border); border-radius: 10px; width: min(100%, 300px); padding: 11px 13px; font-size: 14px; }
+.search::placeholder { color: var(--quiet); }
+.grid { display: grid; gap: 10px; }
+.trend { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: center; gap: 16px; text-align: left; width: 100%; padding: 20px 23px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); }
+.trend:hover { border-color: #687660; background: #212a21; }
+.stage { color: var(--green); font-size: 13px; font-weight: 650; }
+.stage.media { color: var(--accent); }
+.meta { color: var(--quiet); font-size: 13px; }
+.title { overflow-wrap: anywhere; font-size: clamp(20px,2vw,25px); font-weight: 680; line-height: 1.22; letter-spacing: -.027em; }
+.frequency { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; color: var(--quiet); font-size: 14px; }
+.frequency strong { color: var(--accent); font-size: 24px; font-variant-numeric: tabular-nums; }
+.empty { border: 1px dashed var(--border); padding: 48px 22px; border-radius: 14px; text-align: center; }
+.empty h2 { font-size: 22px; letter-spacing: -.025em; margin: 0 0 9px; }
+.empty p { font-size: 15px; margin: 0; color: var(--quiet); }
+.notice { color: var(--quiet); margin-bottom: 14px; }
+.inline-button, .more { color: var(--text); border: 1px solid var(--border); background: transparent; border-radius: 8px; padding: 7px 12px; }
+.inline-button:hover, .more:hover { border-color: var(--accent); color: var(--accent); }
+.more { margin: 23px auto 0; min-width: 120px; display: block; }
+[hidden] { display: none !important; }
+dialog { margin: auto; padding: 0; color: var(--text); border: 1px solid #556153; border-radius: 16px; background: var(--panel); width: min(680px, calc(100% - 26px)); max-height: min(90vh,780px); }
+dialog::backdrop { background: #070b08b8; }
+.dialog-body { padding: 26px 30px; }
+.dialog-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.close { display: grid; place-items: center; width: 35px; height: 35px; padding: 0; border-radius: 8px; border: 1px solid var(--border); color: var(--text); background: transparent; font-size: 23px; line-height: 1; }
+.dialog-body h2 { font-size: clamp(25px,5vw,34px); line-height: 1.15; margin: 11px 0 9px; letter-spacing: -.037em; overflow-wrap: anywhere; }
+.dialog-body p { color: var(--quiet); line-height: 1.6; margin: 8px 0 0; overflow-wrap: anywhere; }
+.dialog-body h3 { margin: 25px 0 10px; font-size: 18px; }
+.sources { list-style: none; margin: 0; padding: 0; }
+.sources li { padding: 14px 0; border-bottom: 1px solid var(--border); }
+.source-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.source-head a, .source-head strong { font-size: 14px; }
+.source-head a { overflow-wrap: anywhere; }
+.dialog-footer { margin-top: 21px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.dialog-error { color: var(--accent); font-size: 13px; }
+@media (max-width: 720px) {
+    .shell { width: calc(100% - 34px); }
+    main { padding-top: 42px; }
+    .trend { grid-template-columns: 1fr; gap: 5px; padding: 14px 16px; }
+    .frequency strong { font-size: 20px; }
+    .toolbar { gap: 10px; }
+    .feed-tools { gap: 12px; margin-top: 25px; align-items: stretch; flex-direction: column-reverse; }
+    .search { width: 100%; }
+    .filters { align-self: start; }
+    .dialog-body { padding: 18px; }
+}
+@media (max-width: 380px) { .running { display: none; } }
+</style>
+</head>
+<body>
+<header>
+    <div class="shell topbar">
+        <a href="/" class="brand"><span class="brand-mark" aria-hidden="true"></span>Улей</a>
+        <div class="toolbar">
+            <span id="running" class="running" hidden></span>
+            <a class="settings" href="/settings">Настройки</a>
+        </div>
+    </div>
+</header>
+<main class="shell">
+    <h1>Тренды</h1>
+    <p class="intro">Подтверждённые тренды по числу упоминаний.</p>
+    <div class="feed-tools">
+        <div class="filters" aria-label="Статус трендов">
+            <button class="filter" type="button" data-filter="all" aria-pressed="true">Все</button>
+            <button class="filter" type="button" data-filter="early" aria-pressed="false">Ранние</button>
+            <button class="filter" type="button" data-filter="media" aria-pressed="false">Уже в СМИ</button>
+        </div>
+        <input class="search" type="search" id="search" aria-label="Поиск тренда" placeholder="Поиск тренда" autocomplete="off">
+    </div>
+    <div id="notice" class="notice" role="status" hidden>Не удалось обновить ленту. <button type="button" class="inline-button" id="retry">Повторить</button></div>
+    <div id="cards" class="grid"></div>
+    <section id="empty" class="empty" role="status">
+        <h2 id="empty-title">Загрузка трендов</h2>
+        <p id="empty-message" hidden></p>
+    </section>
+    <button class="more" id="more" type="button" hidden>Показать ещё</button>
+</main>
+<dialog id="details" aria-labelledby="detail-title">
+    <div class="dialog-body">
+        <div class="dialog-head"><span id="detail-stage" class="stage"></span><button class="close" type="button" aria-label="Закрыть" autofocus>×</button></div>
+        <h2 id="detail-title"></h2>
+        <p id="detail-frequency"></p>
+        <h3>Источники</h3>
+        <p id="detail-notice" role="status" hidden></p>
+        <ul class="sources" id="detail-sources"></ul>
+        <section id="detail-context" hidden>
+            <h3>Что происходит вокруг тренда</h3>
+            <ul class="sources" id="detail-context-items"></ul>
+        </section>
+        <div class="dialog-footer">
+            <button class="inline-button" id="hide" type="button">Скрыть для всех</button>
+            <span class="dialog-error" id="detail-error" role="status"></span>
+        </div>
+    </div>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const elements = document.querySelectorAll(".filter");
+const detail = $("details");
+let items = [];
+let selectedFilter = "all";
+let selectedCard;
+let loaded = false;
+let currentRequest = false;
+let visibleLimit = 12;
+let feedTag;
+let detailRequest;
+let hasAssessedPhenomena = false;
+
+function node(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+}
+
+function stageText(status) {
+    return status === "media" ? "Уже в СМИ" : "Ранний тренд";
+}
+
+const plurals = new Intl.PluralRules("ru");
+const dated = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+const calendarDay = new Intl.DateTimeFormat("ru-RU", {day: "numeric", month: "long", timeZone: "UTC"});
+
+function mentionLabel(card) {
+    const word = {one: "упоминание", few: "упоминания", many: "упоминаний"}[plurals.select(card.mentions_count)];
+    return word + " · " + calendarDay.format(new Date(card.mentions_date + "T00:00:00Z"));
+}
+
+function detailFrequency(card) {
+    const pattern = {
+        rising: "Частота растёт", falling: "Частота снижается", flat: "Частота стабильна",
+        fluctuating: "Частота меняется волнами", insufficient_coverage: "Для свежей оценки не хватает данных"
+    }[card.frequency_pattern];
+    return card.mentions_count + " " + mentionLabel(card) + (pattern ? " · " + pattern : "");
+}
+
+function renderCard(card) {
+    const button = node("button", "trend");
+    button.type = "button";
+    button.addEventListener("click", () => showDetail(card));
+    const frequency = node("span", "frequency");
+    frequency.append(node("strong", "", card.mentions_count), node("span", "", mentionLabel(card)));
+    button.append(node("span", "title", card.title), frequency);
+    return button;
+}
+
+function render() {
+    const search = $("search").value.trim().toLowerCase();
+    const filtered = items.filter(item =>
+        (selectedFilter === "all" || item.status === selectedFilter)
+        && (!search || item.title.toLowerCase().includes(search))
+    );
+    $("cards").replaceChildren(...filtered.slice(0, visibleLimit).map(renderCard));
+    $("more").hidden = filtered.length <= visibleLimit;
+    $("empty").hidden = filtered.length > 0 || !loaded;
+    if (filtered.length) return;
+    const queried = search || selectedFilter !== "all";
+    const gatheringHistory = items.length === 0 && !hasAssessedPhenomena;
+    if (gatheringHistory) {
+        $("empty-title").textContent = "Собираем историю упоминаний";
+        $("empty-message").textContent = "Считаем три полных суток отдельно для каждого явления.";
+    } else {
+        $("empty-title").textContent = queried ? "Ничего не найдено" : "Подтверждённых трендов пока нет";
+        $("empty-message").textContent = queried ? "Попробуйте другой запрос или фильтр." : "Карточки появятся, когда частота упоминаний вырастет.";
+    }
+    $("empty-message").hidden = false;
+}
+
+async function load() {
+    if (currentRequest) return;
+    currentRequest = true;
+    $("notice").hidden = true;
+    try {
+        const response = await fetch("/api/dashboard/trends", {cache: "no-cache"});
+        if (!response.ok) throw new Error();
+        const tag = response.headers.get("etag");
+        if (tag && tag === feedTag) return;
+        const data = await response.json();
+        feedTag = tag;
+        items = data.items;
+        hasAssessedPhenomena = data.has_assessed_phenomena;
+        loaded = true;
+        $("running").textContent = data.is_running ? "Сбор идёт" : "Сбор на паузе";
+        $("running").classList.toggle("active", data.is_running);
+        $("running").hidden = false;
+        render();
+    } catch {
+        $("notice").hidden = false;
+        if (!loaded) $("empty").hidden = true;
+    } finally {
+        currentRequest = false;
+    }
+}
+
+async function showDetail(card) {
+    detailRequest?.abort();
+    selectedCard = card;
+    $("detail-stage").textContent = stageText(card.status);
+    $("detail-stage").className = "stage " + card.status;
+    $("detail-title").textContent = card.title;
+    $("detail-frequency").textContent = detailFrequency(card);
+    $("detail-error").textContent = "";
+    $("detail-sources").replaceChildren();
+    $("detail-context").hidden = true;
+    $("detail-context-items").replaceChildren();
+    const notice = $("detail-notice");
+    notice.hidden = false;
+    notice.textContent = "Загружаем ссылки…";
+    detail.showModal();
+    const request = new AbortController();
+    detailRequest = request;
+    try {
+        const response = await fetch("/api/dashboard/trends/" + encodeURIComponent(card.code), {signal: request.signal});
+        if (!response.ok) throw new Error();
+        const updated = await response.json();
+        if (request.signal.aborted) return;
+        $("detail-frequency").textContent = detailFrequency(updated);
+        $("detail-sources").replaceChildren(...updated.sources.map(entry => {
+            const item = node("li"), row = node("div", "source-head");
+            if (entry.url) {
+                const link = node("a", "", entry.source);
+                link.href = entry.url;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                row.append(link);
+            } else {
+                row.append(node("strong", "", entry.source));
+            }
+            row.append(node("span", "meta", dated.format(new Date(entry.observed_at))));
+            item.append(row);
+            return item;
+        }));
+        const kinds = {investment: "Инвестиции", construction: "Строительство", hiring: "Найм", capacity: "Производство"};
+        const context = updated.context || [];
+        $("detail-context-items").replaceChildren(...context.map(entry => {
+            const item = node("li"), row = node("div", "source-head");
+            const link = node("a", "", entry.source);
+            link.href = entry.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            row.append(link);
+            if (entry.published_at) row.append(node("span", "meta", dated.format(new Date(entry.published_at))));
+            item.append(node("strong", "", kinds[entry.kind] + " — " + entry.subject), row);
+            return item;
+        }));
+        $("detail-context").hidden = context.length === 0;
+        notice.hidden = true;
+    } catch (error) {
+        if (error.name !== "AbortError") notice.textContent = "Не удалось загрузить источники.";
+    }
+}
+
+detail.addEventListener("close", () => { if (!detail.open) detailRequest?.abort(); });
+
+$("hide").addEventListener("click", async () => {
+    const code = selectedCard.code;
+    $("hide").disabled = true;
+    $("detail-error").textContent = "";
+    try {
+        const response = await fetch("/api/memory/trends/" + encodeURIComponent(code), {method: "PATCH"});
+        if (response.status === 401 || response.status === 503) {
+            $("detail-error").textContent = "Для этого действия нужен вход в настройки.";
+            return;
+        }
+        if (!response.ok) throw new Error();
+        items = items.filter(card => card.code !== code);
+        detail.close();
+        render();
+    } catch {
+        $("detail-error").textContent = "Не удалось скрыть тренд. Попробуйте снова.";
+    } finally {
+        $("hide").disabled = false;
+    }
+});
+
+detail.querySelector(".close").addEventListener("click", () => detail.close());
+elements.forEach(button => button.addEventListener("click", () => {
+    selectedFilter = button.dataset.filter;
+    elements.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+    visibleLimit = 12;
+    if (loaded) render();
+}));
+$("search").addEventListener("input", () => {
+    visibleLimit = 12;
+    if (loaded) render();
+});
+$("more").addEventListener("click", () => {
+    visibleLimit += 12;
+    render();
+});
+$("retry").addEventListener("click", load);
+setInterval(() => { if (!document.hidden && !detail.open) load(); }, 60000);
+load();
+</script>
+</body>
+</html>

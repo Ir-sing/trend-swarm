@@ -1,8 +1,13 @@
-import math
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from publicsuffix2 import get_sld
+
+
+OBSERVATION_DAY = timedelta(days=1)
+COVERAGE_GAP = "Разрыв наблюдений источника больше суток"
 
 
 def event_time(value):
@@ -23,100 +28,116 @@ def source_host(url: str, platform: str | None = None) -> str:
     return get_sld(host, strict=True) or host
 
 
+def joined_coverage(rows) -> dict:
+    spans = {}
+    for source, start, end in rows:
+        if not timedelta(0) < end - start <= OBSERVATION_DAY:
+            continue
+        periods = spans.setdefault(source, [])
+        if periods and start <= periods[-1][1]:
+            periods[-1] = (periods[-1][0], max(end, periods[-1][1]))
+        else:
+            periods.append((start, end))
+    return spans
+
+
 class TrendMathEngine:
-    WINDOW_HOURS = 4
-    BACKGROUND_WINDOWS = 5
-    SPIKE_Z_SCORE = 2.5
     MATCH_DISTANCE = 0.35
+    MIN_MENTIONS = 5
+    MIN_OBSERVATION_DAYS = 3
+    DAY = OBSERVATION_DAY
+    DAY_ZONE = ZoneInfo(os.getenv("HIVE_ANALYSIS_TZ", "Europe/Moscow"))
+
+    @classmethod
+    def day_start(cls, stamp: datetime) -> datetime:
+        return stamp.astimezone(cls.DAY_ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    @classmethod
+    def published_day(cls, stamp: datetime, precise: bool = True):
+        return cls.day_start(stamp).date() if precise else stamp.date()
+
+    @classmethod
+    def observation_start(cls, now: datetime) -> datetime:
+        return cls.day_start(now) - timedelta(days=cls.MIN_OBSERVATION_DAYS)
 
     @classmethod
     def calculate_kpis_against_baseline(
-        cls, events: list[dict], scans: dict[str, list[datetime]], now: datetime
+        cls, events: list[dict], spans: dict, now: datetime, *, watch_started_at: datetime,
+        uncertain: list[dict] | None = None,
     ) -> dict:
-        """Сравнивает окна с одинаковым набором наблюдавшихся площадок."""
-        size = cls.BACKGROUND_WINDOWS + 1
-        counts = [set() for _ in range(size)]
-        coverage = [set() for _ in range(size)]
-        authors = set()
-
-        def bucket(time):
-            time = event_time(time)
-            if time is None:
-                return None
-            age = (now - time).total_seconds() / 3600
-            index = int(age // cls.WINDOW_HOURS)
-            return index if 0 <= index < size else None
-
-        for host, times in scans.items():
-            for time in times:
-                index = bucket(time)
-                if index is not None:
-                    coverage[index].add(host)
-
-        valid_events = []
-        for event in events:
-            index = bucket(event.get("timestamp"))
-            host = event.get("source_host")
-            if index is None or not host or host not in coverage[index]:
-                continue
-            key = event.get("content_key") or event.get("event")
-            if key:
-                valid_events.append((index, host, key, event))
-                if index == 0 and event.get("author"):
-                    authors.add((event.get("platform", host), event["author"]))
-
-        # Упоминания одной публикации на разных площадках дают один вклад.
-        # Для сопоставления окон используем только площадки, проверенные и сейчас,
-        # и в каждом из окон исторической выборки.
-        common_hosts = set.intersection(*coverage)
-        for index, host, key, _ in valid_events:
-            if host in common_hosts:
-                counts[index].add(key)
-
-        baseline = [len(window) for window in counts[1:]]
-        current = len(counts[0])
-        mean = sum(baseline) / len(baseline)
-        deviation = math.sqrt(sum((value - mean) ** 2 for value in baseline) / len(baseline))
-        z_score = (current - mean) / max(deviation, 1.0) if common_hosts else None
-
-        recent_counts = []
-        comparable = set.intersection(*coverage[:3])
-        for index in range(3):
-            recent_counts.append(len({
-                key for i, host, key, _ in valid_events if i == index and host in comparable
-            }))
-        c0, c1, c2 = recent_counts
-        velocity = (c0 - c1) / cls.WINDOW_HOURS if comparable else None
-        acceleration = (c0 - 2 * c1 + c2) / cls.WINDOW_HOURS ** 2 if comparable else None
-
-        spike = False
-        platforms = {
-            event.get("platform", host) for _, host, _, event in valid_events if host in common_hosts
-        }
-        for platform in platforms:
-            single = [
-                len({
-                    key for i, host, key, event in valid_events
-                    if i == index and host in common_hosts and event.get("platform", host) == platform
-                })
-                for index in range(size)
-            ]
-            average = sum(single[1:]) / cls.BACKGROUND_WINDOWS
-            std = math.sqrt(sum((c - average) ** 2 for c in single[1:]) / cls.BACKGROUND_WINDOWS)
-            if (single[0] - average) / max(std, 1.0) >= cls.SPIKE_Z_SCORE:
-                spike = True
-                break
-        latest_by_content = {}
-        for _, _, key, event in valid_events:
+        """Measure completed 24-hour days from the first observed evidence of this phenomenon."""
+        start = watch_started_at.astimezone(timezone.utc)
+        completed = max(0, (now - start) // cls.DAY)
+        ready_at = start + cls.MIN_OBSERVATION_DAYS * cls.DAY
+        cutoff = start + completed * cls.DAY
+        latest_three = cutoff - cls.MIN_OBSERVATION_DAYS * cls.DAY
+        unresolved_until = {}
+        for event in uncertain or ():
             stamp = event_time(event.get("timestamp"))
-            if key not in latest_by_content or stamp < latest_by_content[key]:
-                latest_by_content[key] = stamp
-        decayed = sum(0.5 ** ((now - stamp).total_seconds() / 86400) for stamp in latest_by_content.values())
-        return {
-            "velocity": velocity,
+            if stamp is None:
+                continue
+            until = (event_time(event.get("until")) or stamp) + timedelta(microseconds=1)
+            if stamp < cutoff and until > start:
+                source_id = event.get("source_id")
+                unresolved_until[source_id] = max(unresolved_until.get(source_id, start), until)
+
+        source_starts = {}
+        if completed >= cls.MIN_OBSERVATION_DAYS:
+            for source, ranges in spans.items():
+                for left, right in ranges:
+                    earliest = max(left, unresolved_until.get(source, start), start)
+                    if earliest <= latest_three and right >= cutoff:
+                        offset, remainder = divmod(earliest - start, cls.DAY)
+                        source_starts[source] = offset + bool(remainder)
+                        break
+        first = max(source_starts.values(), default=completed)
+        buckets = [{} for _ in range(completed - first)]
+        for event in events:
+            stamp, key = event_time(event.get("timestamp")), event.get("mention_key")
+            if stamp and key and event.get("source_id") in source_starts:
+                index = (stamp - start) // cls.DAY - first
+                if 0 <= index < len(buckets):
+                    buckets[index].setdefault(key, event)
+        counts = [len(bucket) for bucket in buckets]
+        acceleration = counts[-1] - counts[-2] if counts else None
+        directions = {(right > left) - (right < left) for left, right in zip(counts, counts[1:])} - {0}
+        pattern = {frozenset(): "flat", frozenset({1}): "rising", frozenset({-1}): "falling"}.get(
+            frozenset(directions), "fluctuating"
+        ) if counts else ("collecting" if completed < cls.MIN_OBSERVATION_DAYS else "insufficient_coverage")
+        authors = {event["author_key"] for event in buckets[-1].values() if event.get("author") and event.get("author_key")} if counts else set()
+        boundaries = (latest_three + index * cls.DAY for index in range(cls.MIN_OBSERVATION_DAYS))
+        days = [
+            {"date": begin.astimezone(cls.DAY_ZONE).date().isoformat(), "started_at": begin.isoformat(),
+             "ended_at": (begin + cls.DAY).isoformat(), "mentions": count}
+            for begin, count in zip(boundaries, counts[-cls.MIN_OBSERVATION_DAYS:])
+        ]
+        activity = {
+            "started_at": start.isoformat(), "ready_at": ready_at.isoformat(),
+            "completed_days": completed, "comparable_days": len(counts), "pattern": pattern,
+            "net_change": counts[-1] - counts[0] if counts else None,
             "acceleration_2nd": acceleration,
-            "z_score": z_score,
+            "measured_at": cutoff.isoformat() if counts else None,
+            "days": days,
+        }
+        growth_proof = {
+            "measurement": "daily_cumulative_second_difference",
+            "measured_at": cutoff.isoformat(),
+            "observation_started_at": start.isoformat(),
+            "time_zone": str(cls.DAY_ZONE),
+            "days": days,
+            "acceleration_2nd": acceleration,
+            "comparable_sources": sorted(str(source) for source in source_starts),
+        } if acceleration is not None and acceleration > 0 else None
+        return {
+            "growth_proof": growth_proof,
+            "activity": activity,
+            "velocity": counts[-1] if counts else None,
+            "acceleration_2nd": acceleration,
             "unique_authors": len(authors),
-            "single_host_spike": spike,
-            "decayed_mentions": decayed,
+            "has_growth": growth_proof is not None,
+            "quiet_background": bool(counts) and not any(counts[-cls.MIN_OBSERVATION_DAYS:]),
+            "comparable_sources": set(source_starts),
+            "next_evaluation_at": ready_at if completed < cls.MIN_OBSERVATION_DAYS else (
+                cutoff + cls.DAY if counts else now + timedelta(minutes=15)
+            ),
         }

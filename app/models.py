@@ -1,8 +1,11 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, ForeignKey, Text, JSON
+from sqlalchemy import BigInteger, Column, Integer, String, Float, Boolean, Date, DateTime, ForeignKey, Text, JSON
 from sqlalchemy.orm import relationship
 from pgvector.sqlalchemy import Vector
 from app.database import Base
+
+
+SCAN_COVERAGE_VERSION = 6
 
 
 def utcnow():
@@ -66,6 +69,9 @@ class Resource(Base):
     locked_by_agent = Column(String, nullable=True)
     locked_at = Column(DateTime(timezone=True), nullable=True)
     last_crawled_at = Column(DateTime(timezone=True), nullable=True)
+    last_success_at = Column(DateTime(timezone=True))
+    connector_changed_at = Column(DateTime(timezone=True))
+    original_name = Column(String)
     cooldown_until = Column(DateTime(timezone=True), nullable=True)
     last_content_hash = Column(String, nullable=True)
     health_status = Column(String, default="HEALTHY")
@@ -74,11 +80,19 @@ class Resource(Base):
     block = relationship("SemanticBlock", back_populates="resources")
 
 
+class SwarmSettings(Base):
+    __tablename__ = "swarm_settings"
+    id = Column(Integer, primary_key=True)
+    is_running = Column(Boolean, nullable=False, default=True)
+    scout_count = Column(Integer, nullable=False, default=4)
+
+
 class SwarmBlackboard(Base):
     __tablename__ = "swarm_blackboard"
     id = Column(Integer, primary_key=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     source_resource_name = Column(String)
+    last_checked_at = Column(DateTime(timezone=True))
     signal_summary = Column(Text, nullable=False)
     search_queries = Column(JSON, nullable=False)
     embedding = Column(Vector(1024), nullable=True)
@@ -95,6 +109,13 @@ class BaselineObservation(Base):
     __tablename__ = "baseline_observations"
     id = Column(Integer, primary_key=True)
     observed_at = Column(DateTime(timezone=True), default=utcnow, index=True)
+    published_at = Column(DateTime(timezone=True))
+    published_day = Column(Date)
+    detected_at = Column(DateTime(timezone=True))
+    monitoring_status = Column(String)
+    last_evaluated_at = Column(DateTime(timezone=True))
+    next_evaluation_at = Column(DateTime(timezone=True))
+    frequency_activity = Column(JSON)
     phenomenon_title = Column(String, nullable=False)
     phenomenon_essence = Column(Text, nullable=False)
     key_phrases = Column(JSON, default=[])
@@ -109,6 +130,10 @@ class BaselineObservation(Base):
     evidence_text = Column(Text)
     evidence_focus = Column(Text)
     evidence_url = Column(String)
+    media_kind = Column(String)
+    is_derived = Column(Boolean)
+    origin_quote = Column(Text)
+    origin_kind = Column(String)
     is_mainstream = Column(Boolean, default=False)
     embedding_model = Column(String, index=True)
     cluster_id = Column(Integer, index=True)
@@ -116,17 +141,49 @@ class BaselineObservation(Base):
     is_promoted = Column(Boolean, default=False)
 
 
+class MarketOrderWatch(Base):
+    __tablename__ = "market_order_watches"
+    phenomenon_id = Column(Integer, ForeignKey("baseline_observations.id", ondelete="CASCADE"), primary_key=True)
+    sku = Column(BigInteger, primary_key=True)
+    search_text = Column(String(120), primary_key=True)
+    points = Column(JSON, default=list, nullable=False)
+    last_attempted_at = Column(DateTime(timezone=True))
+    last_success_at = Column(DateTime(timezone=True))
+    last_error = Column(String)
+
+
 class SourceScan(Base):
     __tablename__ = "source_scans"
     id = Column(Integer, primary_key=True)
     source_id = Column(Integer, ForeignKey("resources.id", ondelete="SET NULL"), index=True)
     scanned_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+    comparable = Column(Boolean, default=False)
+    coverage_version = Column(Integer, default=SCAN_COVERAGE_VERSION)
+    feed_head = Column(String)
+    covered_from = Column(DateTime(timezone=True))
+    succeeded = Column(Boolean, default=True)
+    diagnosis = Column(String)
+
+
+PENDING_SCAN_DIAGNOSIS = "Публикации получены и ждут разбора"
+
+
+class PendingSourceScan(Base):
+    __tablename__ = "pending_source_scans"
+    source_id = Column(Integer, ForeignKey("resources.id", ondelete="CASCADE"), nullable=False, index=True)
+    scan_id = Column(Integer, ForeignKey("source_scans.id", ondelete="CASCADE"), primary_key=True)
+    ready_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    source_signature = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
 
 
 class SourceDocument(Base):
     __tablename__ = "source_documents"
     source_id = Column(Integer, ForeignKey("resources.id", ondelete="CASCADE"), primary_key=True)
     document_key = Column(String, primary_key=True)
+    visual_complete = Column(Boolean)
+    visual_attempted_at = Column(DateTime(timezone=True))
+    visual_error = Column(String)
 
 
 class TrendMemory(Base):
@@ -135,12 +192,20 @@ class TrendMemory(Base):
     code = Column(String, unique=True, nullable=False)
     title = Column(String, nullable=False)
     core_essence = Column(Text, nullable=False)
+    provenance = Column(String)
     keywords_multilang = Column(JSON, default=[])
     embedding = Column(Vector(1024), nullable=True)
     embedding_model = Column(String, index=True)
     acceleration_2nd = Column(Float)
     synthesized_at = Column(DateTime(timezone=True))
+    growth_proof = Column(JSON)
+    reader_title = Column(String)
+    reader_summary = Column(Text)
+    reader_checked_at = Column(DateTime(timezone=True))
+    reader_evidence_id = Column(Integer)
     decayed_mentions = Column(Float)
+    mentions_total = Column(Integer)
+    daily_mentions = Column(JSON)
     lifecycle_status = Column(String, default="CALIBRATING_BASELINE")
     first_seen_at = Column(DateTime(timezone=True), default=utcnow)
     last_updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -162,6 +227,7 @@ class MetaInsight(Base):
     title = Column(String, nullable=False)
     linked_trend_codes = Column(JSON, nullable=False)
     pattern_type = Column(String, default="CROSS_INDUSTRY")
+    provenance = Column(String)
     consumer_pain_summary = Column(Text, nullable=False)
     investment_or_product_thesis = Column(Text, nullable=True)
     confidence_score = Column(Float, nullable=True)
@@ -187,3 +253,13 @@ class PhenomenonReview(Base):
     __tablename__ = "phenomenon_reviews"
     evidence_pair_key = Column(String, primary_key=True)
     same_phenomenon = Column(Boolean, nullable=False)
+
+
+class ObservationContextReview(Base):
+    __tablename__ = "observation_context_reviews"
+    demand_id = Column(Integer, ForeignKey("baseline_observations.id", ondelete="CASCADE"), primary_key=True)
+    context_id = Column(Integer, ForeignKey("baseline_observations.id", ondelete="CASCADE"), primary_key=True)
+    kind = Column(String)
+    subject = Column(Text)
+    context_subject = Column(Text)
+    review_version = Column(Integer)

@@ -7,8 +7,6 @@ services:
       POSTGRES_USER: swarm_admin
       POSTGRES_PASSWORD: swarm_password
       POSTGRES_DB: trend_swarm
-    ports:
-      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -18,6 +16,7 @@ services:
       retries: 10
 
   swarm_app:
+    build: .
     image: ghcr.io/ir-sing/trend-swarm:latest
     container_name: swarm_backend
     restart: always
@@ -28,8 +27,23 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       DATABASE_URL: postgresql+asyncpg://swarm_admin:swarm_password@db:5432/trend_swarm
+      SWARM_ADMIN_TOKEN: ${SWARM_ADMIN_TOKEN:-}
+      SWARM_HERMES_TOKEN: ${SWARM_HERMES_TOKEN:-}
+      LOCAL_LLM_URL: ${LOCAL_LLM_URL:-http://host.docker.internal:11434}
+      LOCAL_VISION_URL: ${LOCAL_VISION_URL:-}
+      LOCAL_AUDIO_URL: ${LOCAL_AUDIO_URL:-}
+      HIVE_ANALYSIS_TZ: ${HIVE_ANALYSIS_TZ:-Europe/Moscow}
+      REDDIT_USER_AGENT: ${REDDIT_USER_AGENT:-}
+      REDDIT_CLIENT_ID: ${REDDIT_CLIENT_ID:-}
+      REDDIT_CLIENT_SECRET: ${REDDIT_CLIENT_SECRET:-}
     ports:
-      - "8000:8000"
+      - "${SWARM_BIND:-127.0.0.1}:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
 
 volumes:
   pgdata:

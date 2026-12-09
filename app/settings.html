@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Настройки — Улей</title>
+    <style>
+        body { font-family: system-ui, sans-serif; background: #121613; color: #e2e8f0; margin: 0; padding: 20px; }
+        .header { display: flex; justify-content: space-between; align-items: center; background: #1b211c; padding: 15px 25px; border-radius: 10px; margin-bottom: 20px; border-bottom: 2px solid #e7ba79; }
+        .btn { padding: 8px 14px; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; color: white; }
+        .btn-green { background: #10b981; } .btn-red { background: #ef4444; } .btn-blue { background: #e7ba79; color: #0f172a; }
+        .tabs { display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }
+        .tab { padding: 10px 16px; background: #1b211c; border-radius: 8px; cursor: pointer; font-size: 13.5px; }
+        .tab.active { background: #e7ba79; color: #0f172a; font-weight: bold; }
+        .card { background: #1b211c; padding: 16px; border-radius: 8px; margin-bottom: 12px; border-left: 4px solid #e7ba79; line-height: 1.5; }
+        table { width: 100%; border-collapse: collapse; background: #1b211c; border-radius: 8px; overflow: hidden; margin-bottom: 18px; }
+        th, td { padding: 11px; text-align: left; border-bottom: 1px solid #39453b; font-size: 13px; }
+        th { background: #121613; }
+        input, select, textarea { width: 100%; padding: 8px; margin-top: 5px; margin-bottom: 10px; background: #121613; border: 1px solid #39453b; color: white; border-radius: 6px; box-sizing: border-box; }
+        .badge { padding: 4px 9px; border-radius: 4px; font-size: 11px; font-weight: bold; background: #39453b; display: inline-block; margin-right: 4px; }
+        .badge-role { background: #d97706; color: #fff; }
+        .back { color: #e7ba79; text-decoration: none; }
+        .header, .header > div { flex-wrap: wrap; gap: 12px; }
+        main, body { max-width: 1280px; margin-inline: auto; }
+        .tab, button { font-family: inherit; }
+        .tab { color: #e2e8f0; border: 1px solid transparent; }
+        .tab-content { overflow-x: auto; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div>
+            <a class="back" href="/">← Тренды</a>
+            <h1 style="margin:5px 0;">Настройки</h1>
+            <small id="swarm-indicator">Загрузка состояния Улья...</small>
+        </div>
+        <div style="display:flex; gap:10px; align-items:center;">
+            <span style="font-size:13px;">Агенты</span>
+            <input type="number" id="scout-count-input" value="4" min="1" max="100" style="width:65px; margin:0; text-align:center;">
+            <button class="btn btn-blue" onclick="scaleSwarm()">Применить</button>
+            <button class="btn btn-green" onclick="toggleSwarm(true)">Запустить</button>
+            <button class="btn btn-red" onclick="toggleSwarm(false)">Пауза</button>
+        </div>
+    </div>
+
+    <div class="tabs">
+        <button type="button" class="tab active" onclick="showTab('tab-agents', this)">Сбор</button>
+        <button type="button" class="tab" onclick="showTab('tab-resources', this)">Источники</button>
+        <button type="button" class="tab" onclick="showTab('tab-models', this)">Модели</button>
+        <button type="button" class="tab" onclick="showTab('tab-logs', this)">Журнал</button>
+    </div>
+
+    <!-- ВКЛАДКА 1: АГЕНТЫ И ДОСКА ТАНЦЕВ -->
+    <div id="tab-agents" class="tab-content">
+        <table>
+            <thead><tr><th>Пчела</th><th>Каста в Улье</th><th>Статус</th><th>Текущий узел / Ресурс</th><th>Выполняемая операция</th><th>Обработано</th></tr></thead>
+            <tbody id="agents-tbody"></tbody>
+        </table>
+        <h4>Очередь проверок</h4>
+        <div id="blackboard-container"></div>
+    </div>
+
+    <!-- ВКЛАДКА 4: РЕСУРСЫ, КЛЮЧИ И ФОРМА ДОБАВЛЕНИЯ НОВОГО URL -->
+    <div id="tab-resources" class="tab-content" style="display:none;">
+        <div id="creds-container"></div>
+        <div class="card" style="border-left-color:#10b981;">
+            <h4 id="resource-form-title" style="margin-top:0;">Добавить источник</h4>
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:10px;">
+                <div>Смысловой блок:<select id="new-res-block"></select></div>
+                <div>Название ресурса:<input id="new-res-name" placeholder="Напр: Форум биохакеров"></div>
+                <div>URL или API-адрес:<input id="new-res-url" placeholder="https://..."></div>
+                <div>Тип коннектора:
+                    <select id="new-res-type">
+                        <option value="rss_feed">rss_feed (RSS / Atom)</option>
+                        <option value="html_scraper">html_scraper (HTML по селектору)</option>
+                        <option value="telegram_web">telegram_web (t.me/s/...)</option>
+                        <option value="youtube_comments">Комментарии YouTube (Data API)</option>
+                        <option value="json_api">json_api (Reddit / 2ch / PubMed)</option>
+                        <option value="hh_vacancies">hh_vacancies (API HH.ru)</option>
+                        <option value="wb_mpstats">Каталог Wildberries</option>
+                    </select>
+                </div>
+                <div>Гео-регион:<input id="new-res-geo" value="RU"></div>
+                <div>Теги (через запятую):<input id="new-res-tags" value="#Custom, #Trends"></div>
+            <textarea id="new-res-config" rows="2" placeholder='Настройки коннектора (JSON), например {"item_selector":"article"}'></textarea>
+            </div>
+            <button id="submit-resource" class="btn btn-green" onclick="saveResource()">Добавить</button>
+            <button id="cancel-resource" class="btn btn-blue" onclick="resetResourceForm()" hidden>Отменить правку</button>
+            <p id="resource-form-status" role="status"></p>
+        </div>
+        <h3>Источники (<span id="res-count">0</span>)</h3>
+        <p id="coverage"></p>
+        <p id="monitoring"></p>
+        <table>
+            <thead><tr><th>Температура</th><th>Ресурс и URL</th><th>Теги и Гео</th><th>Коннектор</th><th>Последняя попытка и результат</th><th>Кто на цветке</th><th>Действия</th></tr></thead>
+            <tbody id="resources-tbody"></tbody>
+        </table>
+        <details class="card">
+            <summary>Заказы Wildberries по явлению</summary>
+            <p>Подключите аналитику кабинета продавца в разделе доступов. Здесь учитываются заказы одного артикула по выбранному запросу.</p>
+            <form id="market-form">
+                <label>Номер явления <input id="market-phenomenon" type="number" min="1" required></label>
+                <label>Артикул WB <input id="market-sku" inputmode="numeric" pattern="[0-9]+" required></label>
+                <label>Поисковый запрос <input id="market-query" maxlength="120" required></label>
+                <button class="btn btn-green" type="submit">Добавить наблюдение</button>
+            </form>
+            <button type="button" class="btn btn-blue" onclick="loadMarketPhenomena()">Последние явления и их номера</button>
+            <button type="button" class="btn btn-blue" onclick="showMarketOrders()">Посмотреть ряды заказов</button>
+            <p id="market-status" role="status"></p>
+            <ul id="market-results"></ul>
+        </details>
+    </div>
+
+    <!-- ВКЛАДКА 5: МОДЕЛИ И ПРОМПТЫ -->
+    <div id="tab-models" class="tab-content" style="display:none;"><div id="models-container"></div></div>
+
+    <!-- ВКЛАДКА 6: ЛОГИ -->
+    <div id="tab-logs" class="tab-content" style="display:none;">
+        <h3>Журнал действий</h3>
+        <table>
+            <thead><tr><th>Время (UTC)</th><th>Субъект (IP / Бот)</th><th>Тип события</th><th>Объект</th><th>Детали операции</th></tr></thead>
+            <tbody id="logs-tbody"></tbody>
+        </table>
+    </div>
+
+<script>
+    let activeResourceEdit = null;
+    let resources = new Map();
+    function showTab(id, el) {
+        document.querySelectorAll('.tab-content').forEach(d => d.style.display = 'none');
+        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+        document.getElementById(id).style.display = 'block';
+        el.classList.add('active');
+        if(id === 'tab-resources') loadResources();
+        if(id === 'tab-models') loadModels();
+        if(id === 'tab-logs') loadAuditLogs();
+    }
+    async function toggleSwarm(run) { await fetch('/api/swarm/toggle?run=' + run, {method: 'POST'}); loadSwarmStatus(); }
+    async function scaleSwarm() {
+        const c = document.getElementById('scout-count-input').value;
+        await fetch('/api/swarm/scale?scout_count=' + c, {method: 'POST'});
+        loadSwarmStatus();
+    }
+    function html(value) {
+        return String(value ?? '').replace(/[&<>"']/g, char => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        })[char]);
+    }
+    async function loadSwarmStatus() {
+        const res = await fetch('/api/swarm/status');
+        const data = await res.json();
+        document.getElementById('swarm-indicator').innerHTML = data.is_running
+            ? `<span style="color:#10b981;">● УЛЕЙ АКТИВЕН 24/7 (Разведчиц и Фуражиров: ${data.scout_count} + Королева + Приёмщица + Страж)</span>`
+            : '<span style="color:#ef4444;">● УЛЕЙ НА ПАУЗЕ</span>';
+        document.getElementById('agents-tbody').innerHTML = data.agents.map(a => `
+            <tr><td><b>🐝 ${html(a.agent_id)}</b></td><td><span class="badge badge-role">${html(a.agent_type)}</span></td><td><span class="badge">${html(a.state)}</span></td><td>${html(a.current_resource)}</td><td>${html(a.current_action)}</td><td>${a.items_processed}</td></tr>
+        `).join('');
+        const bb = data.blackboard || [];
+        document.getElementById('blackboard-container').innerHTML = bb.length ? bb.map(b => `
+            <div class="card" style="padding:10px 14px;">
+                <b>Источник танца: ${html(b.source_resource_name)}</b> <span class="badge">Ключи: ${html((b.search_queries || []).join(', '))}</span>
+                <span class="badge">Проверено блоков: ${(b.checked_by_blocks || []).length} / ${(b.target_block_types || []).length}</span>
+                <div style="font-size:12.5px; color:#cbd5e1; margin-top:4px;">${html(b.signal_summary)}</div>
+            </div>
+        `).join('') : '<small style="color:#94a3b8;">Нет активных запросов по сигналам.</small>';
+    }
+    function resourceDate(value) {
+        return value ? new Date(value).toLocaleString("ru-RU") : "пока нет";
+    }
+    async function loadResources() {
+        const data = await (await fetch('/api/resources')).json();
+        resources = new Map(data.resources.map(r => [r.id, r]));
+        document.getElementById('res-count').innerText = data.resources.length;
+        const range = data.coverage;
+        document.getElementById('coverage').textContent =
+            `За 24 ч попытка для ${range.attempted_24h} из ${range.active} активных · успешно ${range.successful_24h}`;
+        const counts = data.monitoring;
+        document.getElementById('monitoring').textContent =
+            `В памяти ${(counts.WATCHING || 0) + (counts.SIGNAL || 0)} · с измеренным ростом ${counts.TREND || 0} · в архиве ${counts.QUIET || 0}`;
+        if (data.blocks && data.blocks.length) {
+            const block = document.getElementById('new-res-block');
+            const selected = block.value;
+            block.innerHTML = data.blocks.map(b => `<option value="${b.id}">${html(b.name)}</option>`).join('');
+            if (data.blocks.some(item => String(item.id) === selected)) block.value = selected;
+        }
+        document.getElementById('creds-container').innerHTML = data.credentials.map(c => `
+            <div class="card" style="display:flex; gap:10px; align-items:center;">
+                <div style="flex:1;"><b>${html(c.title)}</b></div>
+                <input id="cred-${html(c.service_name)}" value="${html(c.api_key_or_token)}" placeholder="URL локальной модели или токен..." style="margin:0; flex:2;">
+                <button class="btn btn-blue" data-service="${html(c.service_name)}" data-title="${html(c.title)}" onclick="saveCred(this.dataset.service, this.dataset.title)">Сохранить</button>
+            </div>
+        `).join('');
+        document.getElementById('resources-tbody').innerHTML = data.resources.map(r => `
+            <tr><td>🍯 <b>${r.temperature}°</b></td><td><b>${html(r.name)}</b><br><small style="color:#94a3b8;">${html(r.url_or_id)}</small></td>
+            <td><span class="badge badge-role">${html(r.geo_region)}</span> ${(r.tags || []).map(t => `<span class="badge">${html(t)}</span>`).join('')}</td>
+            <td><span class="badge">${html(r.connector_type)}</span></td><td>${html(resourceDate(r.last_crawled_at))}<br>
+                <small>Успешная проверка: ${html(resourceDate(r.last_success_at))}</small>
+                ${r.last_error ? `<br><small>${html(r.last_error)}</small>` : ""}</td>
+            <td>${html(r.locked_by_agent || '-')}</td>
+            <td style="display:flex; gap:6px;">
+                <button class="btn btn-blue" onclick="editResource(${r.id})">Править</button>
+                <button class="btn ${r.is_active ? 'btn-green' : 'btn-red'}" onclick="toggleRes(${r.id})">${r.is_active ? 'Вкл' : 'Выкл'}</button>
+                <button class="btn btn-red" onclick="deleteRes(${r.id})">✕</button>
+            </td></tr>
+        `).join('');
+    }
+    function editResource(id) {
+        const resource = resources.get(id);
+        if (!resource) return;
+        activeResourceEdit = id;
+        document.getElementById('resource-form-title').textContent = 'Изменить источник';
+        document.getElementById('submit-resource').textContent = 'Сохранить';
+        document.getElementById('cancel-resource').hidden = false;
+        document.getElementById('new-res-block').value = resource.block_id;
+        document.getElementById('new-res-name').value = resource.name;
+        document.getElementById('new-res-url').value = resource.url_or_id;
+        document.getElementById('new-res-type').value = resource.connector_type;
+        document.getElementById('new-res-geo').value = resource.geo_region;
+        document.getElementById('new-res-tags').value = (resource.tags || []).join(', ');
+        document.getElementById('new-res-config').value = JSON.stringify(resource.connector_config || {});
+        document.getElementById('resource-form-status').textContent = '';
+        document.getElementById('new-res-name').focus();
+    }
+    function resetResourceForm() {
+        activeResourceEdit = null;
+        document.getElementById('resource-form-title').textContent = 'Добавить источник';
+        document.getElementById('submit-resource').textContent = 'Добавить';
+        document.getElementById('cancel-resource').hidden = true;
+        document.getElementById('new-res-name').value = '';
+        document.getElementById('new-res-url').value = '';
+        document.getElementById('new-res-type').value = 'rss_feed';
+        document.getElementById('new-res-geo').value = 'RU';
+        document.getElementById('new-res-tags').value = '';
+        document.getElementById('new-res-config').value = '';
+        document.getElementById('resource-form-status').textContent = '';
+    }
+    async function saveResource() {
+        const status = document.getElementById('resource-form-status');
+        const tagsRaw = document.getElementById('new-res-tags').value;
+        let connectorConfig;
+        try {
+            connectorConfig = JSON.parse(document.getElementById('new-res-config').value || '{}');
+        } catch {
+            status.textContent = 'Настройки коннектора должны быть корректным JSON.';
+            return;
+        }
+        const payload = {
+            connector_config: connectorConfig,
+            block_id: parseInt(document.getElementById('new-res-block').value),
+            name: document.getElementById('new-res-name').value,
+            url_or_id: document.getElementById('new-res-url').value,
+            connector_type: document.getElementById('new-res-type').value,
+            geo_region: document.getElementById('new-res-geo').value || 'RU',
+            tags: tagsRaw.split(',').map(t => t.trim()).filter(Boolean)
+        };
+        try {
+            const url = activeResourceEdit === null ? '/api/resources' : `/api/resources/${activeResourceEdit}`;
+            const response = await fetch(url, {method: activeResourceEdit === null ? 'POST' : 'PUT',
+                headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+            if (!response.ok) {
+                const error = (await response.json()).detail;
+                status.textContent = typeof error === 'string' ? error
+                    : error?.map(item => item.msg).join('. ') || 'Источник сохранить не удалось.';
+                return;
+            }
+            resetResourceForm();
+            status.textContent = 'Источник сохранён.';
+            await loadResources();
+        } catch {
+            status.textContent = 'Не удалось связаться с сервером.';
+        }
+    }
+    async function deleteRes(id) {
+        if(confirm('Удалить этот ресурс из базы?')) {
+            await fetch(`/api/resources/${id}`, {method:'DELETE'});
+            loadResources();
+        }
+    }
+    async function saveCred(service_name, title) {
+        const val = document.getElementById('cred-' + service_name).value;
+        await fetch('/api/credentials', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({service_name, title, api_key_or_token: val})});
+        alert('Сохранено!');
+    }
+    async function marketRequest(path, options) {
+        const status = document.getElementById('market-status');
+        status.textContent = '';
+        try {
+            const response = await fetch(path, options);
+            const data = await response.json();
+            if (!response.ok) {
+                status.textContent = typeof data.detail === 'string' ? data.detail
+                    : data.detail?.map(item => item.msg).join('. ') || 'Запрос не выполнен.';
+                return null;
+            }
+            return data;
+        } catch {
+            status.textContent = 'Не удалось получить ответ сервера.';
+            return null;
+        }
+    }
+    function showMarketResults(rows) {
+        const list = document.getElementById('market-results');
+        list.replaceChildren(...rows.map(text => {
+            const entry = document.createElement('li');
+            entry.textContent = text;
+            return entry;
+        }));
+    }
+    async function loadMarketPhenomena() {
+        const data = await marketRequest('/api/memory/phenomena?limit=20');
+        if (data) showMarketResults(data.map(row => `${row.id} · ${row.title}${row.has_market_watch ? ' · есть наблюдение WB' : ''}`));
+    }
+    function marketPath() {
+        const field = document.getElementById('market-phenomenon');
+        if (!field.reportValidity()) return null;
+        return `/api/memory/phenomena/${encodeURIComponent(field.value)}/market`;
+    }
+    async function showMarketOrders() {
+        const path = marketPath();
+        if (!path) return;
+        const data = await marketRequest(path);
+        if (!data) return;
+        showMarketResults(data.length ? data.map(row => {
+            const days = row.daily_orders.map(day => `${day.date} — ${day.orders}`).join(', ');
+            return `${row.sku} · ${row.search_text} · ${row.last_error || days || 'Данные ещё не получены'}`;
+        }) : ['Наблюдения по Wildberries пока нет.']);
+    }
+    document.getElementById('market-form').addEventListener('submit', async event => {
+        event.preventDefault();
+        const path = marketPath();
+        if (!path) return;
+        const data = await marketRequest(path, {method:'POST', headers:{'Content-Type':'application/json'},
+            body: JSON.stringify({sku: document.getElementById('market-sku').value,
+                search_text: document.getElementById('market-query').value})});
+        if (data) document.getElementById('market-status').textContent = data.status === 'scheduled'
+            ? 'Наблюдение добавлено.' : 'Наблюдение сохранено. Нужен доступ к аналитике продавца.';
+    });
+    async function toggleRes(id) { await fetch(`/api/resources/${id}/toggle`, {method:'PATCH'}); loadResources(); }
+    async function loadModels() {
+        const models = await (await fetch('/api/models')).json();
+        document.getElementById('models-container').innerHTML = models.map(m => `
+            <div class="card"><h4>${html(m.title)} (${html(m.role_name)})</h4>
+            Провайдер (ollama / vllm / openrouter): <input id="prov-${html(m.role_name)}" value="${html(m.provider)}">
+            Модель: <input id="mod-${html(m.role_name)}" value="${html(m.model_name)}">
+            Адрес API: <input id="base-${html(m.role_name)}" value="${html(m.api_base || '')}">
+            Подключение: <input id="service-${html(m.role_name)}" value="${html(m.credential_service || 'llm_local')}">
+            Температура: <input id="temp-${html(m.role_name)}" type="number" min="0" max="2" step="0.1" value="${m.temperature ?? 0.2}">
+            Таймаут (сек.): <input id="timeout-${html(m.role_name)}" type="number" min="1" max="300" value="${m.timeout_seconds ?? 90}">
+            Промпт: <textarea id="pr-${html(m.role_name)}" rows="6">${html(m.system_prompt)}</textarea>
+            <button class="btn btn-blue" data-role="${html(m.role_name)}" data-title="${html(m.title)}" onclick="saveModel(this.dataset.role, this.dataset.title)">Сохранить на лету</button></div>
+        `).join('');
+    }
+    async function saveModel(role_name, title) {
+        await fetch('/api/models', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+            role_name, title, provider: document.getElementById('prov-' + role_name).value,
+            model_name: document.getElementById('mod-' + role_name).value,
+            api_base: document.getElementById('base-' + role_name).value || null,
+            credential_service: document.getElementById('service-' + role_name).value,
+            temperature: Number(document.getElementById('temp-' + role_name).value),
+            timeout_seconds: Number(document.getElementById('timeout-' + role_name).value), system_prompt: document.getElementById('pr-' + role_name).value
+        })});
+        alert('Обновлено!');
+    }
+    async function loadAuditLogs() {
+        const logs = await (await fetch('/api/audit-logs')).json();
+        document.getElementById('logs-tbody').innerHTML = logs.map(l => `
+            <tr>
+                <td><small>${new Date(l.created_at).toLocaleString('ru-RU')}</small></td>
+                <td><b>${html(l.actor)}</b></td>
+                <td><span class="badge badge-role">${html(l.action_type)}</span></td>
+                <td>${html(l.target)}</td>
+                <td>${html(l.details)}</td>
+            </tr>
+        `).join('');
+    }
+    setInterval(() => { if (!document.hidden) loadSwarmStatus(); }, 6000);
+    loadSwarmStatus();
+</script>
+</body>
+</html>

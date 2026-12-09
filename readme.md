@@ -49,45 +49,34 @@
 
 ---
 
-## 🚀 Быстрый старт (Docker Compose)
+## Быстрый старт с Docker Compose
 
-Самый простой способ запустить проект — использовать Docker Compose.
+Разверните проект из ZIP или клонируйте репозиторий.
 
-### 1. Клонируйте репозиторий
-
-```bash
+```sh
 git clone https://github.com/Ir-sing/trend-swarm.git
 cd trend-swarm
 ```
 
-### 2. Настройте переменные окружения
+Создайте файл `.env` рядом с `docker-compose.yml`. Задайте разные случайные значения для `SWARM_ADMIN_TOKEN` и `SWARM_HERMES_TOKEN`. Для генерации каждого значения можно использовать `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
-Создайте файл `.env` в корне проекта (рядом с `docker-compose.yml`) и добавьте необходимые ключи. Пример:
+Подключите Ollama с моделями `qwen2.5:3b` и `bge-m3`. На сервере Ollama выполните:
 
-```env
-# Пример конфигурации (уточните необходимые переменные в коде)
-DATABASE_URL=postgresql+asyncpg://swarm_admin:swarm_password@db:5432/trend_swarm
-# Ключи для LLM (например, для LiteLLM)
-OPENAI_API_KEY=ваш_ключ
-# ANTHROPIC_API_KEY=...
+```sh
+ollama pull qwen2.5:3b
+ollama pull bge-m3
 ```
 
-### 3. Запустите стек
+Модельный сервер должен принимать соединения от контейнера «Улья». Адрес по умолчанию — `http://host.docker.internal:11434`. Для другого сервера укажите `LOCAL_LLM_URL` в `.env`. При использовании прокси включите адрес Ollama во внутренней сети в `NO_PROXY` контейнера приложения. Поставщика, модели и промпты можно настроить со страницы «Настройки».
 
-```bash
-docker-compose up --build -d
+```sh
+docker compose build
+docker compose up -d --pull never --wait
 ```
 
-- **Приложение (API):** `http://localhost:8000`
-- **PostgreSQL:** `localhost:5432` (пользователь: `swarm_admin`, пароль: `swarm_password`)
+Откройте ленту по адресу `http://127.0.0.1:8000`. Для входа в настройки используйте имя `admin` и пароль `SWARM_ADMIN_TOKEN`. Гермес передаёт `SWARM_HERMES_TOKEN` в заголовке `Authorization: Bearer`. PostgreSQL доступен контейнерам по внутренней сети. Команда `docker compose down` остановит сервисы и сохранит том базы.
 
-### 4. Остановка
-
-```bash
-docker-compose down
-```
-
-> **Примечание:** Файл `docker-compose.yml` использует образ `ghcr.io/ir-sing/trend-swarm:latest`. При необходимости вы можете изменить тег или собрать образ локально (секция `build: .` уже присутствует).
+Подробности проверки и обновления действующей установки приведены в [ACCEPTANCE.md](ACCEPTANCE.md).
 
 ---
 
@@ -104,7 +93,7 @@ docker-compose down
     pip install -r requirements.txt
     ```
 
-3.  Настройте переменную `DATABASE_URL` (см. `.env` пример выше), указывая на вашу локальную БД.
+3.  Задайте `DATABASE_URL` для локального PostgreSQL в формате `postgresql+asyncpg://user:password@localhost:5432/dbname`.
 4.  Запустите приложение:
 
     ```bash
