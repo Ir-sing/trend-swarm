@@ -1,9 +1,9 @@
-name: Build and Push Swarm Image to GHCR
+name: Test Swarm Image and Publish Release Tags
 
 on:
   push:
     branches: [ "main", "master" ]
-    tags: [ 'v*.*.*' ]  # Добавляем триггер на теги для релизов
+    tags: [ 'v*.*.*' ]
 
 permissions:
   contents: read
@@ -12,14 +12,45 @@ permissions:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: uley-test-only
+          POSTGRES_DB: uley_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d uley_test"
+          --health-interval 5s
+          --health-timeout 4s
+          --health-retries 10
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Verify live pilot acceptance for this revision
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        env:
+          LIVE_ACCEPTANCE: ${{ vars.HIVE_LIVE_ACCEPTANCE }}
+        run: |
+          set -euo pipefail
+          jq -e --arg revision "$(git rev-parse HEAD)" '
+            . as $report | .revision == $revision and .target == 0.98
+            and .measurement_parameters.minimum_observation_days == 3
+            and .elapsed_observation_days >= .measurement_parameters.minimum_observation_days
+            and .assessed_phenomena > 0
+            and .observation_history_ready == true
+            and .release_target_supported == true
+            and (all([.precision, .recall, .scouts, .source_windows, .comparable_source_checks, .feed_refresh][];
+                     .target_supported == true and (.lower_95 | type == "number") and .lower_95 >= $report.target))
+          ' <<< "$LIVE_ACCEPTANCE" > /dev/null
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -35,14 +66,34 @@ jobs:
             type=semver,pattern={{version}}
             type=ref,event=branch
             type=sha,format=short
-            latest
 
-      - name: Build and push Docker image
+      - name: Build release image
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
+          push: false
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Test release image
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          mapfile -t image_tags <<< "$IMAGE_TAGS"
+          docker run --rm --network host --volume "$GITHUB_WORKSPACE/tests:/qa:ro" \
+            -e DATABASE_URL=postgresql+asyncpg://postgres:uley-test-only@127.0.0.1:5432/uley_test \
+            -e SWARM_TEST_POSTGRES=1 "${image_tags[0]}" python -m unittest discover -s /qa -v
+
+      - name: Push the tested image
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then docker push "$tag"; fi
+          done <<< "$IMAGE_TAGS"
